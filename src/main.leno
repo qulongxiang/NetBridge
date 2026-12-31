@@ -3,13 +3,15 @@
 import "SDL3" as SDL3
 import dirs
 import threads
+import ffi
 import "./portmap.leno" as pm
 import "./connmgr.leno" as cm
 import "./monitor.leno" as mon
 import "./logsview.leno" as logv
 import "./settings.leno" as setv
+import "./settings.leno" as cfg
 import "./forward.leno" as fwd
-use SDL3.(Event, Renderer, Label, Button, VBox, HBox, TitleBar, Window)
+use SDL3.(Event, Renderer, Label, Button, VBox, HBox, TitleBar, Window, CheckBox, OverlayDialog, Tray)
 
 Array[Button] gNavBtns = []
 Array[string] gNavIds = []
@@ -21,6 +23,135 @@ string gCurrentModule = "connmgr"
 // 上一拍是否有弹窗（新增 / 编辑 / 删除确认）：模态层可能先于主循环回调处理 ESC 并关掉弹窗，
 // 仅看「当前是否打开」会把这次 ESC 误判为退出应用 ⇒ 用上一拍状态兜底吞掉同一次按键
 bool gDlgWasOpen = false
+
+// ==================== 托盘 + 关闭行为（微信式） ====================
+// close_action："ask"（每次询问）/ "minimize"（收到托盘）/ "exit"（直接退出），存 settings.json
+Tray? gTray = null
+bool gTrayOK = false          // 托盘创建成功 **且** 点击拦截成功（否则不能启用「收进托盘」，避免窗口找不回）
+Ptr[u8] gTrayPx = null        // 图标像素缓冲（保持存活，surface 引用它）
+OverlayDialog? gCloseDlg = null
+bool gCloseDlgOpen = false
+CheckBox? gRememberCb = null
+bool gForceQuit = false
+
+func pack_bgra(int r, int g, int b, int a): int {
+    // BGRA8888 小端：u32 = a<<24 | r<<16 | g<<8 | b；超出 int32 正数范围时取有符号位模式
+    int v = a * 16777216 + r * 65536 + g * 256 + b
+    if v > 2147483647 { v = v - 4294967296 }
+    return v
+}
+
+// 自绘 32x32 托盘图标：品牌蓝底 + 白色 "N"
+func build_tray_icon(): Ptr[u8] {
+    int SZ = 32
+    Ptr[u8] px = ffi.malloc(SZ * SZ * 4)
+    if px == null { return null }
+    int bg = pack_bgra(37, 99, 235, 255)
+    int wh = pack_bgra(255, 255, 255, 255)
+    for SZ * SZ to i {
+        int x = i % SZ
+        int y = i / SZ
+        int c = bg
+        bool bar1 = x >= 6 and x <= 11 and y >= 6 and y <= 25
+        bool bar2 = x >= 20 and x <= 25 and y >= 6 and y <= 25
+        bool diag = y >= 6 and y <= 25 and x >= 6 and x <= 25 and (x - 6) >= (y - 6) - 4 and (25 - y) >= (x - 12) - 4 and (x - 6) <= (y - 6) + 6
+        if bar1 or bar2 or diag { c = wh }
+        ffi.write_int(px, i * 4, c)
+    }
+    return px
+}
+
+func ensure_tray() {
+    gTrayPx = build_tray_icon()
+    if gTrayPx == null { return }
+    Ptr[u8] surf = SDL3.createSurfaceFromRaw(32, 32, SDL3.PIXELFORMAT_BGRA8888, gTrayPx, 32 * 4)
+    if surf == null { return }
+    gTray = SDL3.createTray({icon: surf, tooltip: "NetBridge · 点击图标回到主窗口"})
+    if gTray is Tray => t {
+        if t.rawPtr() == null { return }      // 空壳：gTrayOK 保持 false，按「无托盘」降级
+        // 拦截托盘点击（不建原生菜单：左/右键都由 pollTrayClick 轮询，统一回到主窗口）
+        gTrayOK = SDL3.interceptTrayClick()
+    }
+}
+
+func hide_to_tray() {
+    if gWin is Window => w { w.hide() }
+}
+
+func show_from_tray() {
+    if gWin is Window => w {
+        w.show()
+        w.restore()
+    }
+}
+
+// 「关闭窗口时做什么」询问弹窗
+func ensure_close_dlg(): OverlayDialog {
+    if gCloseDlg is OverlayDialog => d { return d }
+    OverlayDialog d = SDL3.createOverlayDialog({
+        w: 460, h: 264, title: "关闭 NetBridge", title_size: 14,
+        scrim: 60, bg_color: #FFFFFFFF, border_color: #E2E8F0FF,
+        text_color: #1E293BFF, dismiss_on_scrim: true, modal: true
+    })
+    d.on_close(func() {
+        gCloseDlgOpen = false
+        SDL3.markFrameRedraw()
+    })
+    if gWin is Window => w { w.addOverlayDialog(d) }
+    gCloseDlg = d
+    return d
+}
+
+func build_close_body(): VBox {
+    VBox body = SDL3.createVBox({pad_x: 22, pad_y: 18, spacing: 12})
+    body.add(SDL3.createLabel({text: "关闭窗口时希望执行什么操作？", font_size: 14}), {grow: 0, shrink: 0, align: 1})
+    body.add(SDL3.createLabel({
+        text: "「最小化到托盘」：窗口收到右下角通知区，任务栏不再显示，后台转发与连接继续运行。\n「直接退出」：停止全部转发与连接后退出程序。",
+        font_size: 12, wrap: true, wrap_w: 400.0, text_color: #64748BFF
+    }), {grow: 0, shrink: 0, align: 1})
+    HBox memRow = SDL3.createHBox({h: 24, pad_y: 0})
+    gRememberCb = SDL3.createCheckBox({text: "记住我的选择，下次不再询问", font_size: 12, checked: false})
+    memRow.add(gRememberCb, {grow: 0, shrink: 0, align: 3})
+    body.add(memRow, {grow: 0, shrink: 0, align: 3})
+    HBox btnRow = SDL3.createHBox({h: 34, pad_y: 0})
+    btnRow.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 1})
+    Button exitBtn = SDL3.createButton({w: 104, h: 32, text: "直接退出", font_size: 13, radius: 6,
+                                        bg_color: #F1F5F9FF, text_color: #DC2626FF})
+    Button minBtn = SDL3.createButton({w: 132, h: 32, text: "最小化到托盘", font_size: 13, radius: 6,
+                                       bg_color: #2563EBFF, text_color: #FFFFFFFF})
+    btnRow.add(exitBtn, {grow: 0, shrink: 0, align: 3})
+    btnRow.add(SDL3.createLabel({text: "  "}), {grow: 0, shrink: 0})
+    btnRow.add(minBtn, {grow: 0, shrink: 0, align: 3})
+    body.add(btnRow, {grow: 0, shrink: 0, align: 3})
+    exitBtn.on_click(func() {
+        if gRememberCb is CheckBox => cb { if cb.is_checked() { cfg.set_str("close_action", "exit") } }
+        gCloseDlgOpen = false
+        if gCloseDlg is OverlayDialog => d { d.hide() }
+        gForceQuit = true
+        SDL3.markFrameRedraw()
+    })
+    minBtn.on_click(func() {
+        if gRememberCb is CheckBox => cb { if cb.is_checked() { cfg.set_str("close_action", "minimize") } }
+        gCloseDlgOpen = false
+        if gCloseDlg is OverlayDialog => d { d.hide() }
+        hide_to_tray()
+        SDL3.markFrameRedraw()
+    })
+    return body
+}
+
+func open_close_dlg() {
+    OverlayDialog d = ensure_close_dlg()
+    d.set_body(build_close_body())
+    d.set_card(460, 264)
+    d.show()
+    gCloseDlgOpen = true
+    SDL3.markFrameRedraw()
+}
+
+func is_any_dialog_open(): bool {
+    return gCloseDlgOpen or cm.is_conn_dialog_open() or pm.is_dialog_open() or logv.is_dialog_open() or setv.is_dialog_open()
+}
 
 func select_nav(string id) {
     gCurrentModule = id
@@ -79,6 +210,7 @@ main() {
     if not win.ok { print("窗口创建失败"); return }
     win.setMinSize(940, 560)
     gWin = win
+    ensure_tray()
 
     var tb = SDL3.createTitleBar({
         title: "NetBridge · 网络工具箱", h: 40, font_size: 14, icon_size: 18,
@@ -135,35 +267,58 @@ main() {
     body.add(right, {grow: 1, shrink: 1})
 
     win.setRootAt(body, 0, titleH)
-    // 全局 120ms 定时器：排空两个引擎的事件 + 刷新实时连接数/流量/监控/日志
+    // 全局 120ms 定时器：排空两个引擎的事件 + 刷新实时连接数/流量/监控/日志 + 托盘点击轮询
     win.addTimer(120, func() {
         pm.tick_portmap()
         cm.tick_connmgr()
         mon.tick_monitor()
         logv.tick_logs()
         setv.tick_settings()
-        gDlgWasOpen = cm.is_conn_dialog_open() or pm.is_dialog_open() or logv.is_dialog_open() or setv.is_dialog_open()
+        // 托盘图标被点（左/右键都一样）：回到主窗口
+        var tc = SDL3.pollTrayClick()
+        if tc.len() >= 3 and not gCloseDlgOpen { show_from_tray() }
+        if gForceQuit { SDL3.requestExit() }
+        gDlgWasOpen = is_any_dialog_open()
     })
     select_nav("connmgr")
 
     win.run(
         func(Event ev): bool {
-            if ev.isQuit() or ev.isWindowClose() { return false }
+            if ev.isQuit() { return false }
+            // 点了「最小化」且有托盘 ⇒ 直接收到托盘（任务栏不再显示，与微信一致）
+            if ev.isWindowMinimized() {
+                if gTrayOK { hide_to_tray() }
+                return true
+            }
+            // 用户关闭请求：标题栏 ✕（自绘 TitleBar）或系统级关闭（Alt+F4 / 任务栏关闭）
+            bool tbClose = tb.is_close_requested()
+            if tbClose { tb.clear_close_request() }
+            if tbClose or ev.isUserClose() {
+                if gTrayOK {
+                    string mode = cfg.get_str("close_action", "ask")
+                    if mode == "minimize" { hide_to_tray(); return true }
+                    if mode == "ask" {
+                        if not gCloseDlgOpen { open_close_dlg() }
+                        return true
+                    }
+                }
+                return false
+            }
             bool esc = ev.isKeyDown() and ev.scancode() == SDL3.Scancode.ESCAPE
             // 弹窗打开时 ESC 只关弹窗（模态层自己消费），不要退出程序
             if esc {
-                bool nowOpen = cm.is_conn_dialog_open() or pm.is_dialog_open() or logv.is_dialog_open() or setv.is_dialog_open()
+                bool nowOpen = is_any_dialog_open()
                 if nowOpen or gDlgWasOpen {
                     gDlgWasOpen = nowOpen
                     return true
                 }
                 return false
             }
-            if tb.is_close_requested() { tb.clear_close_request(); return false }
             return true
         },
         func(Renderer r) { }
     )
+    if gTray is Tray => t { t.destroy() }
     // 退出前停掉所有后台转发 / 连接任务，留一点时间让线程收尾关闭 socket
     fwd.stop_all()
     cm.stop_all()

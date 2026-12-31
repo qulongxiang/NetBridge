@@ -102,6 +102,20 @@ export func set_bool(string key, bool v) {
     put_value(key, if v then "1" else "0")
 }
 
+export func get_str(string key, string def): string {
+    ensure_loaded()
+    int i = find_key(key)
+    if i < 0 { return def }
+    string raw = gRows[i][1].trim()
+    if raw == "" { return def }
+    return raw
+}
+
+export func set_str(string key, string v) {
+    ensure_loaded()
+    put_value(key, v)
+}
+
 // 测试辅助：清空内存缓存，下次读取重新从磁盘加载
 export func reset_cache() {
     gRows = []
