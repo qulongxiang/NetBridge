@@ -1,0 +1,88 @@
+// store 模块测试（无 GUI）：往返读写（含中文 / 引号 / 反斜杠）、缺失文件、损坏 JSON
+// 只使用临时文件名，测试结束删除，不触碰真实的 portmap.json / connmgr.json
+import dirs
+import files
+import "../src/store.leno" as store
+
+const string TMP_ROUND = "__test_store_roundtrip.json"
+const string TMP_BAD   = "__test_store_broken.json"
+const string TMP_MISS  = "__test_store_missing.json"
+
+// 清理临时文件（用 store 自带的 drop_rows，顺便验证它可用）
+func rm(string name) {
+    store.drop_rows(name)
+}
+
+main() {
+    // 0) 数据目录可用
+    print("data_dir=" + store.data_dir() + "\n")
+
+    // 1) 往返：中文 / 引号 / 反斜杠 / 逗号 / 空字段
+    rm(TMP_ROUND)
+    rm(TMP_BAD)
+    rm(TMP_MISS)
+    Array[Array[string]] rows = []
+    rows.add(["1", "国家局-日常", "Any IP", "9002", "10.10.0.102", "8080", "业务系统"])
+    rows.add(["2", "含\"引号\"与\\反斜杠, 逗号", "", "65535", "localhost", "22", ""])
+    rows.add(["3", "空格 与	制表符", "0.0.0.0", "1", "127.0.0.1", "80", "末行"])
+    bool saved = store.save_rows(TMP_ROUND, rows)
+    var loaded = store.load_rows(TMP_ROUND)
+    bool round_ok = false
+    if loaded is Array[Array[string]] => back {
+        if back.len() == 3 {
+            round_ok = back[0][1] == "国家局-日常" and back[0][2] == "Any IP" and back[0][3] == "9002"
+                      and back[0][6] == "业务系统"
+                      and back[1][1] == "含\"引号\"与\\反斜杠, 逗号" and back[1][2] == ""
+                      and back[1][3] == "65535" and back[1][6] == ""
+                      and back[2][1] == "空格 与	制表符" and back[2][5] == "80"
+        }
+    }
+    print("roundtrip: saved=" + _str(saved) + " loaded=" + _str(loaded != null) + " ok=" + _str(round_ok) + "\n")
+
+    // 2) 空行表往返（用户把规则全删掉的情况）
+    Array[Array[string]] empty = []
+    bool saved_empty = store.save_rows(TMP_ROUND, empty)
+    var loaded_empty = store.load_rows(TMP_ROUND)
+    bool empty_ok = saved_empty and loaded_empty != null and loaded_empty is Array[Array[string]]
+    int empty_len = -1
+    if loaded_empty is Array[Array[string]] => eb { empty_len = eb.len() }
+    empty_ok = empty_ok and empty_len == 0
+    print("empty_table: saved=" + _str(saved_empty) + " loaded=" + _str(loaded_empty != null)
+          + " len=" + _str(empty_len) + "\n")
+
+    // 3) 文件不存在 → null
+    rm(TMP_MISS)
+    var miss = store.load_rows(TMP_MISS)
+    bool miss_ok = miss == null
+    print("missing_file: null=" + _str(miss_ok) + "\n")
+
+    // 4) 损坏 JSON → null
+    string badPath = dirs.join(store.data_dir(), TMP_BAD)
+    files.write(badPath, "{[[[ not-json 中文")
+    var bad = store.load_rows(TMP_BAD)
+    bool bad_ok = bad == null
+    print("broken_json: null=" + _str(bad_ok) + "\n")
+
+    // 5) 空文件 → null
+    files.write(badPath, "")
+    var blank = store.load_rows(TMP_BAD)
+    bool blank_ok = blank == null
+    print("empty_file: null=" + _str(blank_ok) + "\n")
+
+    // 6) 类型不符（JSON 对象而非矩阵）→ null
+    files.write(badPath, "{\"a\":1}")
+    var wrong = store.load_rows(TMP_BAD)
+    bool wrong_ok = wrong == null
+    print("wrong_shape: null=" + _str(wrong_ok) + "\n")
+
+    // 清理
+    rm(TMP_ROUND)
+    rm(TMP_BAD)
+    rm(TMP_MISS)
+    bool clean_ok = not files.exists(dirs.join(store.data_dir(), TMP_ROUND))
+                   and not files.exists(badPath)
+    print("cleanup: " + _str(clean_ok) + "\n")
+
+    bool pass = saved and round_ok and empty_ok and miss_ok and bad_ok and blank_ok and wrong_ok and clean_ok
+    print("TEST_RESULT=" + (if pass then "PASS" else "FAIL") + "\n")
+}

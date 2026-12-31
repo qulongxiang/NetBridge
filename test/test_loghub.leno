@@ -1,0 +1,62 @@
+// loghub 功能测试：add → 内存/落盘 → 筛选 → 导出 → 清除 → 重新加载
+import sys
+import files
+import dirs
+import "../src/loghub.leno" as logh
+import "../src/store.leno" as store
+
+main() {
+    string dir = store.data_dir()
+    // 备份旧文件（测试完还原，避免污染）
+    string p = dirs.join(dir, "logs.json")
+    string bak = ""
+    bool had = files.exists(p)
+    if had {
+        try { bak = files.read(p) } catch e { print("[test] read old logs err: " + _str(e) + "\n") }
+    }
+
+    logh.clear_all()
+    logh.add("信息", "测试模块", "第一条消息")
+    logh.add("警告", "测试模块", "第二条 warning")
+    logh.add("错误", "测试模块", "第三条 error")
+    int c = logh.count()
+    int cw = logh.count_of("警告")
+    int ce = logh.count_of("错误")
+    var all = logh.rows_for("全部", "")
+    var only_err = logh.rows_for("错误", "")
+    var kw = logh.rows_for("", "warning")
+    string ex = logh.export_txt()
+    bool exported = ex != "" and files.exists(ex)
+    int exLen = 0
+    if exported {
+        try { exLen = files.read(ex).byte_len() } catch e { print("[test] read export err\n") }
+    }
+
+    // 重新从磁盘加载（模拟重启）
+    logh.reset_cache()
+    int reloaded = logh.count()
+    bool persisted = reloaded == 3 and logh.rows_for("信息", "")[0][3] == "第一条消息"
+
+    // 清空后应为 0，且再来一条正常
+    logh.clear_all()
+    int cleared = logh.count()
+    logh.add("信息", "测试模块", "清空后的新日志")
+    int after = logh.count()
+    bool ok = c == 3 and cw == 1 and ce == 1 and all.len() == 3 and only_err.len() == 1
+              and kw.len() == 1 and exported and exLen > 0 and persisted and cleared == 0 and after == 1
+    print("loghub: count=" + _str(c) + " warn=" + _str(cw) + " err=" + _str(ce) + " all=" + _str(all.len())
+          + " onlyErr=" + _str(only_err.len()) + " kw=" + _str(kw.len()) + " export=" + _str(exported)
+          + " exLen=" + _str(exLen) + " reloaded=" + _str(reloaded) + " cleared=" + _str(cleared)
+          + " after=" + _str(after) + "\n")
+
+    // 清理 / 还原
+    if had {
+        try { files.write(p, bak) } catch e { print("[test] restore logs err: " + _str(e) + "\n") }
+    } else {
+        try { files.delete(p) } catch e { print("[test] delete logs err: " + _str(e) + "\n") }
+    }
+    if exported {
+        try { files.delete(ex) } catch e { print("[test] delete export err: " + _str(e) + "\n") }
+    }
+    print("TEST_RESULT=" + (if ok then "PASS" else "FAIL") + "\n")
+}

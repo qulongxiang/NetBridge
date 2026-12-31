@@ -1,0 +1,18 @@
+[package]
+name = "MyDeskTool"
+version = "0.1.0"
+description = "A Leno package"
+authors = ""
+license = "Apache-2.0"
+leno_version = ">=0.1.0"
+entry = "src/main.leno"
+
+[dependencies]
+
+[dev-dependencies]
+
+[modules]
+root = "lib"
+
+[requires]
+LenoSDL3 = ">=0.2.0"

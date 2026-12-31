@@ -1,0 +1,88 @@
+// 转发引擎功能测试（无 GUI）：监听 → 转发字节 → 计数 → 停止 → 端口占用报错
+import sockets
+import threads
+import "../src/forward.leno" as fwd
+
+const int ECHO_PORT = 39200
+const int FWD_PORT = 39201
+
+func echo_srv(Atomic stop) {
+    var srv = sockets.listen("127.0.0.1", ECHO_PORT)
+    while stop.load() == 0 {
+        var rdy = sockets.select([srv], 100)
+        if rdy.len() == 0 { continue }
+        var c = srv.accept()
+        while stop.load() == 0 {
+            var d = c.recv(4096)
+            if d == null or d == "" { break }
+            c.send(d)
+        }
+        c.close()
+    }
+    srv.close()
+}
+
+func wait_event(string want, int timeout_ms): Array[string]? {
+    int waited = 0
+    while waited < timeout_ms {
+        var ev = fwd.next_event()
+        if ev != null {
+            if ev[0] == want { return ev }
+        }
+        threads.sleep(20)
+        waited += 20
+    }
+    return null
+}
+
+main() {
+    var stop = threads.atomic(0)
+    threads.start(echo_srv, stop)
+    threads.sleep(200)
+
+    // 1) 正常启动
+    bool ok1 = fwd.start_fwd(1, "127.0.0.1", FWD_PORT, "127.0.0.1", ECHO_PORT)
+    print("start=" + _str(ok1) + "\n")
+    var up = wait_event("up", 2000)
+    print("up_event=" + _str(up != null) + "\n")
+
+    // 2) 客户端经转发器收发
+    var cli = sockets.connect("127.0.0.1", FWD_PORT)
+    cli.send("hello-forward")
+    var got = ""
+    int rounds = 0
+    while rounds < 50 and got.byte_len() < 13 {
+        if sockets.select([cli], 50).len() > 0 {
+            var d = cli.recv(4096)
+            if d == null or d == "" { break }
+            got += d
+        }
+        rounds += 1
+    }
+    print("echo_back=" + got + "\n")
+    threads.sleep(150)
+    int inB = fwd.in_bytes_of(1)
+    int outB = fwd.out_bytes_of(1)
+    print("conns=" + _str(fwd.conns_of(1)) + " in=" + _str(inB) + " out=" + _str(outB) + "\n")
+    cli.close()
+    threads.sleep(200)
+    print("conns_after_close=" + _str(fwd.conns_of(1)) + "\n")
+
+    // 3) 停止 + 清理
+    fwd.stop_fwd(1)
+    var down = wait_event("down", 2000)
+    print("down_event=" + _str(down != null) + "\n")
+    fwd.finish_job(1)
+    print("has_job_after_stop=" + _str(fwd.has_job(1)) + "\n")
+
+    // 4) 端口已被占用 → err 事件
+    bool ok2 = fwd.start_fwd(2, "127.0.0.1", ECHO_PORT, "127.0.0.1", ECHO_PORT)
+    var err = wait_event("err", 2000)
+    print("start2=" + _str(ok2) + " err_event=" + _str(err != null) + " msg=" + (if err != null then err[2] else "") + "\n")
+    fwd.finish_job(2)
+
+    bool pass = ok1 and up != null and got == "hello-forward" and inB == 13 and outB == 13 and down != null and not fwd.has_job(1) and err != null
+    print("TEST_RESULT=" + (if pass then "PASS" else "FAIL") + "\n")
+    stop.store(1)
+    threads.sleep(300)
+}

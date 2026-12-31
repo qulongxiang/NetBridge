@@ -1,0 +1,73 @@
+// store.leno —— 轻量 JSON 行表持久化（%APPDATA%\NetBridge\<name>）
+// ---------------------------------------------------------------------------
+// 行表 = Array[Array[string]]：每行字段含义由调用方（portmap / connmgr）约定，
+// 本模块只负责“数据目录 / 读 / 写”三件事，不涉及任何业务字段。
+//   · 目录：%APPDATA%\NetBridge；APPDATA 为空（非 Windows 或环境缺失）时回退到
+//     dirs.res_dir()\NetBridge，保证单测 / 无环境变量场景也能落盘。
+//   · 读取：文件不存在 / 内容为空 / JSON 解析失败 一律返回 null（由调用方决定回退策略），
+//     解析失败会打日志，便于定位损坏文件。
+//   · 写入：自动创建数据目录（单层），失败返回 false 并打日志。
+import sys
+import dirs
+import files
+import jsons
+
+// 数据目录（%APPDATA%\NetBridge）
+export func data_dir(): string {
+    string app = sys.env("APPDATA")
+    if app != "" {
+        return dirs.join(app, "NetBridge")
+    }
+    return dirs.join(dirs.res_dir(), "NetBridge")
+}
+
+// 读取行表；文件不存在 / 内容为空 / 不是字符串矩阵 → null
+export func load_rows(string name): Array[Array[string]]? {
+    string path = dirs.join(data_dir(), name)
+    if not files.exists(path) { return null }
+    string raw = ""
+    try {
+        raw = files.read(path)
+    } catch e {
+        print("[store] 读取 " + path + " 失败：" + _str(e) + "\n")
+        return null
+    }
+    if raw.trim() == "" { return null }
+    var dec = jsons.decode(raw)
+    if dec is Array[Array[string]] => rows { return rows }
+    print("[store] 解析 " + path + " 失败：内容不是字符串行表\n")
+    return null
+}
+
+// 写出行表（自动创建数据目录）
+export func save_rows(string name, Array[Array[string]] rows): bool {
+    string dir = data_dir()
+    if not dirs.exists(dir) {
+        bool made = dirs.mkdir(dir)
+        if not made {
+            print("[store] 创建目录失败：" + dir + "\n")
+            return false
+        }
+    }
+    string path = dirs.join(dir, name)
+    string txt = jsons.encode(rows)
+    try {
+        files.write(path, txt)
+    } catch e {
+        print("[store] 写入 " + path + " 失败：" + _str(e) + "\n")
+        return false
+    }
+    return true
+}
+
+// 删除行表文件（供测试清理用；文件不存在时也返回 true）
+export func drop_rows(string name): bool {
+    string path = dirs.join(data_dir(), name)
+    if not files.exists(path) { return true }
+    try {
+        return files.delete(path)
+    } catch e {
+        print("[store] 删除 " + path + " 失败：" + _str(e) + "\n")
+        return false
+    }
+}

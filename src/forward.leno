@@ -1,0 +1,187 @@
+// forward.leno —— 真实 TCP 端口转发引擎（listen → 接受连接 → 双向转发 → 目标主机）
+// 线程模型：每条规则一个 accept 线程；每个进来的连接一个 relay 线程；
+//           线程只碰 socket 与 Atomic，不碰任何 UI 控件；状态经 Channel 回传 UI 线程。
+import sockets
+import threads
+
+// 并行数组：同一下标对应同一条转发任务（Atomic 是值类型不能为 null，故不用结构体字段）
+Array[int] gIds = []
+Array[Atomic] gStops = []
+Array[Atomic] gConns = []
+Array[Atomic] gInb = []
+Array[Atomic] gOutb = []
+Channel? gEv = null
+
+func ensure_ev(): Channel {
+    if gEv == null { gEv = threads.channel(512) }
+    return gEv
+}
+
+func post_event(string kind, int id, string msg) {
+    try { ensure_ev().try_send([kind, _str(id), msg]) } catch e { return }
+}
+
+func find_idx(int id): int {
+    for 0 : gIds.len() - 1 to i {
+        if gIds[i] == id { return i }
+    }
+    return -1
+}
+
+func remove_idx(int idx) {
+    if idx < 0 or idx >= gIds.len() { return }
+    gIds.remove(idx)
+    gStops.remove(idx)
+    gConns.remove(idx)
+    gInb.remove(idx)
+    gOutb.remove(idx)
+}
+
+// ---------- 线程入口：监听 ----------
+func accept_worker(int id, string bind_ip, int in_port, string out_ip, int out_port,
+                   Atomic stop, Atomic conns, Atomic inb, Atomic outb) {
+    Socket srv = null
+    try {
+        srv = sockets.listen(bind_ip, in_port)
+    } catch e {
+        post_event("err", id, "监听 " + bind_ip + ":" + _str(in_port) + " 失败：" + _str(e))
+        return
+    }
+    if srv == null {
+        // listen 失败返回 null（端口被占用 / 无权限），不会抛异常
+        post_event("err", id, "监听 " + bind_ip + ":" + _str(in_port) + " 失败：端口已被占用或无权限")
+        return
+    }
+    post_event("up", id, "已监听 " + bind_ip + ":" + _str(in_port) + " → " + out_ip + ":" + _str(out_port))
+    while stop.load() == 0 {
+        var rdy = sockets.select([srv], 100)
+        if rdy.len() == 0 { continue }
+        Socket c = null
+        try { c = srv.accept() } catch e2 { continue }
+        if c == null { continue }
+        conns.add(1)
+        int fd = c.detach()
+        threads.start(relay_worker, fd, out_ip, out_port, id, stop, conns, inb, outb)
+    }
+    try { srv.close() } catch e3 { print("[fwd] close listener: " + _str(e3) + "\n") }
+    post_event("down", id, "")
+}
+
+// ---------- 线程入口：单连接双向转发 ----------
+func relay_worker(int fd, string out_ip, int out_port, int id,
+                  Atomic stop, Atomic conns, Atomic inb, Atomic outb) {
+    Socket c = sockets.from_fd(fd)
+    Socket t = null
+    try {
+        t = sockets.connect(out_ip, out_port)
+    } catch e {
+        post_event("warn", id, "连接目标 " + out_ip + ":" + _str(out_port) + " 失败：" + _str(e))
+        try { c.close() } catch e1 { print("[fwd] close client: " + _str(e1) + "\n") }
+        conns.sub(1)
+        return
+    }
+    if t == null {
+        post_event("warn", id, "连接目标 " + out_ip + ":" + _str(out_port) + " 失败：目标不可达或拒绝连接")
+        try { c.close() } catch e1b { print("[fwd] close client: " + _str(e1b) + "\n") }
+        conns.sub(1)
+        return
+    }
+    while stop.load() == 0 {
+        // 阻塞等任一侧可读（50ms 超时用于响应停止标志），再用 0 超时分别判定方向
+        var rd = sockets.select([c, t], 50)
+        if rd.len() == 0 { continue }
+        if sockets.select([c], 0).len() > 0 {
+            var chunk = c.recv(16384)
+            if chunk == null or chunk == "" { break }
+            if not t.send(chunk) { break }
+            inb.add(chunk.byte_len())
+        }
+        if sockets.select([t], 0).len() > 0 {
+            var chunk2 = t.recv(16384)
+            if chunk2 == null or chunk2 == "" { break }
+            if not c.send(chunk2) { break }
+            outb.add(chunk2.byte_len())
+        }
+    }
+    try { c.close() } catch e2 { print("[fwd] close client: " + _str(e2) + "\n") }
+    try { t.close() } catch e3 { print("[fwd] close target: " + _str(e3) + "\n") }
+    conns.sub(1)
+}
+
+func looks_ipv4(string s): bool {
+    if s.len() < 7 or s.len() > 15 { return false }
+    int dots = 0
+    for s.to_bytes() to b {
+        if b == 46 { dots += 1 }
+        eif b < 48 or b > 57 { return false }
+    }
+    return dots == 3
+}
+
+// ---------- 供 UI 调用的接口 ----------
+export func start_fwd(int id, string in_ip, int in_port, string out_ip, int out_port): bool {
+    ensure_ev()
+    if find_idx(id) >= 0 { return false }
+    if in_port <= 0 or in_port > 65535 or out_port <= 0 or out_port > 65535 { return false }
+    if out_ip == "" { return false }
+    string bind_ip = "0.0.0.0"
+    if in_ip != "" and in_ip != "Any IP" { bind_ip = in_ip }
+    if not looks_ipv4(bind_ip) { return false }
+    var stop = threads.atomic(0)
+    var conns = threads.atomic(0)
+    var inb = threads.atomic(0)
+    var outb = threads.atomic(0)
+    gIds.add(id)
+    gStops.add(stop)
+    gConns.add(conns)
+    gInb.add(inb)
+    gOutb.add(outb)
+    threads.start(accept_worker, id, bind_ip, in_port, out_ip, out_port, stop, conns, inb, outb)
+    return true
+}
+
+export func stop_fwd(int id): bool {
+    int idx = find_idx(id)
+    if idx < 0 { return false }
+    gStops[idx].store(1)
+    return true
+}
+
+export func stop_all() {
+    for 0 : gStops.len() - 1 to i { gStops[i].store(1) }
+}
+
+export func has_job(int id): bool {
+    return find_idx(id) >= 0
+}
+
+export func conns_of(int id): int {
+    int idx = find_idx(id)
+    if idx < 0 { return 0 }
+    return gConns[idx].load()
+}
+
+export func in_bytes_of(int id): int {
+    int idx = find_idx(id)
+    if idx < 0 { return 0 }
+    return gInb[idx].load()
+}
+
+export func out_bytes_of(int id): int {
+    int idx = find_idx(id)
+    if idx < 0 { return 0 }
+    return gOutb[idx].load()
+}
+
+// UI 定时器每拍调用：取一条事件（无事件返回 null）
+export func next_event(): Array[string]? {
+    if gEv == null { return null }
+    var m = gEv.try_receive()
+    if m is Array[string] => a { return a }
+    return null
+}
+
+// 收到 down / err 事件后调用：该 id 的监听线程已退出，从任务表移除
+export func finish_job(int id) {
+    remove_idx(find_idx(id))
+}

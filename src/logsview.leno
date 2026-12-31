@@ -1,0 +1,285 @@
+// logsview.leno —— 日志中心模块（主工具的一个功能子页面）
+// 聚合展示 loghub 的运行日志：级别筛选 + 关键字搜索 + 导出 TXT + 清空（带确认框）
+// 日志数据由 loghub.leno 维护（内存缓冲 + %APPDATA%\NetBridge\logs.json 落盘），本页只负责展示 / 导出 / 清空。
+import "SDL3" as SDL3
+import dirs
+import "./store.leno" as store
+import "./loghub.leno" as logh
+use SDL3.(Widget, Window, Table, Label, Button, Edit, ComboBox, HBox, VBox, Badge, OverlayDialog)
+
+const string LOGS_FILE = "logs.json"
+const string LOGS_EMPTY = "暂无日志 —— 启动转发或连接后会自动记录"
+
+// ---- 控件引用（页面销毁后由 on_leave 置 null；timer 里用前必须判空 / 类型收窄）----
+Table? gTable = null
+Edit? gSearch = null
+ComboBox? gFilter = null
+Label? gFoot = null
+Badge? gBadge = null
+Window? gParent = null
+
+// ---- 页面状态 ----
+bool gPageActive = false
+string gLastSig = ""          // 上一拍的日志指纹（条数 + 末行时间/级别/模块/内容），变化才重建表格
+
+// ---- 清空确认弹窗 ----
+OverlayDialog? gConfirm = null
+bool gConfirmOpen = false
+int gConfirmTotal = 0
+
+// ==================== 指纹 / 路径辅助 ====================
+
+// 日志指纹：条数 + 最后一行的时间/级别/模块/内容
+// （logs.json 满 500 条后条数不再变化，靠末行变化感知新日志；内容相同但秒级时间戳不同也能区分）
+func log_fingerprint(): string {
+    int n = logh.count()
+    Array[Array[string]] all = logh.rows_for("全部", "")
+    if all.len() == 0 { return _str(n) + "|" }
+    Array[string] tail = all[all.len() - 1]
+    if tail.len() < 4 { return _str(n) + "|" }
+    return _str(n) + "|" + tail[0] + "|" + tail[1] + "|" + tail[2] + "|" + tail[3]
+}
+
+func logs_path(): string {
+    return dirs.join(store.data_dir(), LOGS_FILE)
+}
+
+// ==================== 刷新 ====================
+
+// 页头 Badge（共 N 条）+ 底部状态栏（各级别计数 + 存储路径）
+func refresh_stats() {
+    int total = logh.count()
+    int nInfo = logh.count_of("信息")
+    int nWarn = logh.count_of("警告")
+    int nErr = logh.count_of("错误")
+    if gBadge is Badge => b {
+        b.set_text("共 " + _str(total) + " 条")
+        if nErr > 0 {
+            // 有错误 → 红色提示
+            b.set_bg_color(#FEF2F2FF)
+            b.set_border_color(#FECACAFF)
+            b.set_text_color(#DC2626FF)
+        } eif nWarn > 0 {
+            // 仅有警告 → 琥珀色提示
+            b.set_bg_color(#FFFBEBFF)
+            b.set_border_color(#FDE68AFF)
+            b.set_text_color(#B45309FF)
+        } else {
+            b.set_bg_color(#EFF6FFFF)
+            b.set_border_color(#BFDBFEFF)
+            b.set_text_color(#2563EBFF)
+        }
+    }
+    if gFoot is Label => f {
+        f.set_text("共 " + _str(total) + " 条 · 信息 " + _str(nInfo) + " · 警告 " + _str(nWarn)
+                   + " · 错误 " + _str(nErr) + " · 存储：" + logs_path())
+    }
+}
+
+// 按当前筛选条件重建表格（set_rows 会清掉单元格颜色，所以每次换数据后重新按级别着色）
+func refresh_table() {
+    string level = "全部"
+    if gFilter is ComboBox => cb {
+        string t = cb.get_selected_text()
+        if t != "" { level = t }
+    }
+    string kw = ""
+    if gSearch is Edit => se { kw = se.get_text().trim() }
+
+    Array[Array[string]] rows = logh.rows_for(level, kw)
+    if gTable is Table => t {
+        t.set_rows(rows)
+        for 0 : rows.len() - 1 to i {
+            Array[string] r = rows[i]
+            string lv = if r.len() >= 2 then r[1] else ""
+            if lv == "信息" {
+                t.set_cell_fg(i, 1, #2563EBFF)
+            } eif lv == "警告" {
+                t.set_cell_fg(i, 1, #B45309FF)
+            } eif lv == "错误" {
+                t.set_cell_fg(i, 1, #DC2626FF)
+            }
+        }
+    }
+    refresh_stats()
+    gLastSig = log_fingerprint()
+    SDL3.markFrameRedraw()
+}
+
+// ==================== 导出 / 清空 ====================
+
+func do_export() {
+    string path = logh.export_txt()
+    if path != "" {
+        SDL3.toast("已导出：" + path)
+    } else {
+        SDL3.toast("导出失败，请检查数据目录权限")
+    }
+}
+
+// 清空入口：先确认再执行（空日志直接提示，不弹确认框）
+func do_clear() {
+    int total = logh.count()
+    if total <= 0 {
+        SDL3.toast("暂无日志可清空")
+        return
+    }
+    if gParent is Window => w {
+        gConfirmTotal = total
+        show_confirm_dlg(w)
+    } else {
+        SDL3.toast("界面尚未就绪，请稍后再试")
+    }
+}
+
+// 真正执行清空（仅由确认框的「确认清空」调用）
+func confirm_clear_logs() {
+    close_confirm_dlg()
+    logh.clear_all()
+    refresh_table()
+    SDL3.toast("日志已清空")
+}
+
+// ==================== 清空确认弹窗 ====================
+
+func ensure_confirm_dlg(Window parent): OverlayDialog {
+    if gConfirm is OverlayDialog => d { return d }
+    OverlayDialog d = SDL3.createOverlayDialog({
+        w: 420, h: 240, title: "确认清空", title_size: 14,
+        scrim: 60, bg_color: #FFFFFFFF, border_color: #E2E8F0FF,
+        text_color: #1E293BFF, dismiss_on_scrim: true, modal: true
+    })
+    // ESC / ✕ / 点遮罩 都会走 close() → on_close：在这里复位标志，保证 ESC 守卫不误判
+    d.on_close(func() {
+        gConfirmOpen = false
+        SDL3.markFrameRedraw()
+    })
+    parent.addOverlayDialog(d)
+    gConfirm = d
+    return d
+}
+
+func build_confirm_body(): VBox {
+    var body = SDL3.createVBox({x: 0, y: 0, w: 416, h: 200, pad_x: 20, pad_y: 14, spacing: 8})
+    body.add(SDL3.createLabel({text: "确定清空全部 " + _str(gConfirmTotal) + " 条日志吗？此操作不可恢复", font_size: 13}), {grow: 0, shrink: 0})
+    body.add(SDL3.createVBox({h: 1}), {grow: 1, shrink: 1, basis: 1})
+    // 底部按钮行：显式 h:32 + pad_y:0 ⇒ 内容区正好 32（否则默认 pad_y:8 ⇒ 内容区 16 < 子按钮自然高 32）
+    var foot = SDL3.createHBox({spacing: 8, h: 32, pad_y: 0})
+    var cancel = SDL3.createButton({w: 84, h: 32, text: "取消", font_size: 13})
+    cancel.on_click(func() { close_confirm_dlg() })
+    var ok = SDL3.createButton({w: 96, h: 32, text: "确认清空", font_size: 13, type: "danger"})
+    ok.on_click(func() { confirm_clear_logs() })
+    foot.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0, align: 1})
+    foot.add(cancel, {grow: 0, shrink: 0, align: 3})
+    foot.add(ok, {grow: 0, shrink: 0, align: 3})
+    body.add(foot, {grow: 0, shrink: 0, basis: 32, align: 3})
+    return body
+}
+
+func show_confirm_dlg(Window parent) {
+    gConfirmOpen = true
+    OverlayDialog ov = ensure_confirm_dlg(parent)
+    ov.set_title("确认清空")
+    ov.set_card(420, 240)
+    ov.set_body(build_confirm_body())
+    ov.show()
+    SDL3.markFrameRedraw()
+}
+
+func close_confirm_dlg() {
+    if gConfirm is OverlayDialog => d { d.hide() }
+    gConfirmOpen = false
+    SDL3.markFrameRedraw()
+}
+
+// 清空确认弹窗是否打开（主框架 ESC 守卫用）
+export func is_dialog_open(): bool { return gConfirmOpen }
+
+// ==================== 主框架定时器 ====================
+
+// 主框架每 120ms 调一次（即使当前不在本页也会调）：不在本页直接返回
+// 只有日志指纹变化才重建表格（否则 120ms 一次重建会闪、丢选中）
+export func tick_logs() {
+    if not gPageActive { return }
+    if gTable == null { return }
+    string sig = log_fingerprint()
+    if sig == gLastSig { return }
+    refresh_table()
+}
+
+// 离开本页时清掉所有指向已销毁控件的引用（页面重建时 build_logs 会重新赋值）
+export func on_leave() {
+    gPageActive = false
+    gTable = null
+    gSearch = null
+    gFilter = null
+    gFoot = null
+    gBadge = null
+    gLastSig = ""
+    // 弹窗挂在 Window 上，不随页面销毁；离开页面时收起并复位标志
+    if gConfirm is OverlayDialog => d { d.hide() }
+    gConfirmOpen = false
+    gConfirmTotal = 0
+}
+
+// ==================== 页面构建 ====================
+
+export func build_logs(Window parent): Widget {
+    gParent = parent
+    gLastSig = ""
+    var root = SDL3.createVBox({pad_x: 18, pad_y: 14, spacing: 12})
+
+    // ---- 页头 ----
+    var header = SDL3.createHBox({spacing: 10, h: 56, pad_y: 0})
+    var hMain = SDL3.createVBox({spacing: 3, pad_y: 0})
+    hMain.add(SDL3.createLabel({text: "日志中心", font_size: 18}), {grow: 0, shrink: 0})
+    hMain.add(SDL3.createLabel({text: "聚合端口映射与连接管理的运行日志、告警与导出", font_size: 12}), {grow: 0, shrink: 0})
+    header.add(hMain, {grow: 1, shrink: 0, align: 1})
+    gBadge = SDL3.createBadge({text: "共 0 条", bg_color: #EFF6FFFF, border_color: #BFDBFEFF, text_color: #2563EBFF})
+    header.add(gBadge, {grow: 0, shrink: 0, align: 3})
+    root.add(header, {grow: 0, shrink: 0, basis: 56, align: 3})
+
+    // ---- 工具栏：级别筛选 + 搜索 + 导出 / 清空 ----
+    // 固定 h 的 HBox：h:48 - pad_y:8*2 = 内容区 32，正好等于子项（按钮 / 输入框）自然高 32；
+    // 子项必须 {grow:0, shrink:0, align:3}，否则可能触发「HBox 子项自然高度超出内容区」告警并导致按钮点不到
+    var bar = SDL3.createHBox({spacing: 8, h: 48, pad_y: 8})
+    gFilter = SDL3.createComboBox({w: 100, h: 32, font_size: 13, items: ["全部", "信息", "警告", "错误"]})
+    if gFilter is ComboBox => cb {
+        cb.set_selected(0)
+        cb.on_change(func(int idx) { refresh_table() })
+    }
+    bar.add(gFilter, {grow: 0, shrink: 0, align: 3})
+    gSearch = SDL3.createEdit({w: 220, h: 32, font_size: 13, placeholder: "搜索模块 / 内容"})
+    if gSearch is Edit => se { se.on_change(func() { refresh_table() }) }
+    bar.add(gSearch, {grow: 0, shrink: 0, align: 3})
+    // 弹性占位：把操作按钮推到最右侧（无此占位时后续控件会紧跟搜索框排布）
+    var gap = SDL3.createLabel({text: ""})
+    bar.add(gap, {grow: 1, shrink: 0, align: 3})
+    var exportBtn = SDL3.createButton({w: 96, h: 32, text: "导出日志", font_size: 13})
+    exportBtn.on_click(func() { do_export() })
+    bar.add(exportBtn, {grow: 0, shrink: 0, align: 3})
+    var clearBtn = SDL3.createButton({w: 80, h: 32, text: "清空日志", font_size: 13})
+    clearBtn.on_click(func() { do_clear() })
+    bar.add(clearBtn, {grow: 0, shrink: 0, align: 3})
+    root.add(bar, {grow: 0, shrink: 0, align: 3})
+
+    // ---- 日志表 ----
+    gTable = SDL3.createTable({
+        headers: ["时间", "级别", "模块", "内容"],
+        col_widths: [150.0, 56.0, 96.0, 560.0],
+        aligns: [0, 1, 0, 0],
+        header_aligns: [0, 1, 0, 0],
+        zebra: true, item_h: 28, header_h: 30, font_size: 12,
+        sortable: false, col_reorder: false, resizable: false,
+        empty_text: LOGS_EMPTY
+    })
+    root.add(gTable, {grow: 1, shrink: 1})
+
+    // ---- 底部状态栏 ----
+    gFoot = SDL3.createLabel({text: "", font_size: 11})
+    root.add(gFoot, {grow: 0, shrink: 0, align: 3})
+
+    gPageActive = true
+    refresh_table()
+    return root
+}

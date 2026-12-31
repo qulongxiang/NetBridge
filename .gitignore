@@ -1,0 +1,11 @@
+# Leno
+*.lenb
+leno.lock
+.lenocache/
+
+# 构建产物
+src/dist/
+
+# 系统
+.DS_Store
+Thumbs.db

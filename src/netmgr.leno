@@ -1,0 +1,609 @@
+// netmgr.leno —— 真实 TCP / UDP 连接引擎（客户端 & 服务端，支持双向收发消息）
+// ---------------------------------------------------------------------------
+// 线程模型（与 forward.leno 一致）：
+//   · 线程里只碰 socket / Atomic / Channel，绝不碰任何 UI 控件；
+//   · 事件用 Channel 的 try_send 回传（up / err / down / warn），UI 线程用 next_event() 取；
+//   · 每个任务另有两条数据通道：
+//       gSendChs[idx]：UI → worker 的待发送消息（string），worker 每拍 try_receive 取出发送；
+//       gRxChs[idx]  ：worker 收到的数据块（string），UI 用 poll_rx(id) 取出并计入消息记录；
+//   · Atomic 是值类型（不能为 null，不能作结构体字段默认值）⇒ 用并行数组 + find_idx / remove_idx；
+//   · listen / connect / udp_bind 失败时返回 null（不抛异常），仍套 try/catch 兜异常。
+// 任务类型：
+//   · server=true  + TCP → listen 监听，select 多路复用全部已接受连接（无子线程），
+//     发送可全发（targets="*"）也可按 peer 序号定向发送（targets="1,3"）
+//   · server=false + TCP → connect 到目标主机；持续收数据；对端断开即 down
+//   · server=true  + UDP → udp_bind 到指定端口，recvfrom 收包；send 时发回最近一次发包的对端
+//   · server=false + UDP → udp_bind("0.0.0.0", 0) 拿随机本地端口；send 时发往 host:port
+// peer 明细（服务端已连接客户端 / UDP 对端）：
+//   实测 Leno 的 Array 跨线程不共享（传参拷贝、模块级全局写入彼此不可见），
+//   只有 Channel / Atomic / Socket 是共享引用 ⇒ worker 每次连接增减时把快照
+//   "seq|ip:port;seq|ip:port" try_send 进 gPeerChs[idx]，UI 在 peers_of() 里排空取最新并缓存。
+import sockets
+import threads
+import strings
+
+// 并行数组：同一下标 = 同一个任务
+Array[int] gIds = []
+Array[Atomic] gStops = []
+Array[Atomic] gConns = []
+Array[Atomic] gRx = []
+Array[Atomic] gTx = []
+Array[Channel] gSendChs = []
+Array[Channel] gRxChs = []
+Array[Channel] gPeerChs = []     // worker → UI 的 peer 快照通道（容量 8，UI 排空取最新）
+Array[string] gPeerLatest = []   // UI 侧缓存：该任务最后一次 peer 快照字符串
+Channel? gEv = null
+
+const int SEND_CAP = 64
+const int RX_CAP = 256
+const int PEER_CAP = 8
+
+func ensure_ev(): Channel {
+    if gEv == null { gEv = threads.channel(512) }
+    return gEv
+}
+
+func post_event(string kind, int id, string msg) {
+    try {
+        ensure_ev().try_send([kind, _str(id), msg])
+    } catch e {
+        print("[netmgr] 事件入队失败：" + _str(e) + "\n")
+    }
+}
+
+func find_idx(int id): int {
+    for 0 : gIds.len() - 1 to i {
+        if gIds[i] == id { return i }
+    }
+    return -1
+}
+
+func remove_idx(int idx) {
+    if idx < 0 or idx >= gIds.len() { return }
+    gIds.remove(idx)
+    gStops.remove(idx)
+    gConns.remove(idx)
+    gRx.remove(idx)
+    gTx.remove(idx)
+    gSendChs.remove(idx)
+    gRxChs.remove(idx)
+    if idx < gPeerChs.len() { gPeerChs.remove(idx) }
+    if idx < gPeerLatest.len() { gPeerLatest.remove(idx) }
+}
+
+func looks_ipv4(string s): bool {
+    if s.len() < 7 or s.len() > 15 { return false }
+    int dots = 0
+    for s.to_bytes() to b {
+        if b == 46 { dots += 1 }
+        eif b < 48 or b > 57 { return false }
+    }
+    return dots == 3
+}
+
+// 0.0.0.0 / :: 是「未指定地址」：只能用于服务端监听，不能作为客户端连接目标
+// （Windows 上 connect 到 0.0.0.0 会失败 WSAEADDRNOTAVAIL 10049）
+func is_unspecified_addr(string s): bool {
+    string t = s.trim().to_lower()
+    return t == "0.0.0.0" or t == "::" or t == "[::]" or t == "0:0:0:0:0:0:0:0"
+}
+
+// ---------- peer 快照（服务端已连接客户端明细 / UDP 对端） ----------
+// 快照字符串格式："seq|ip:port;seq|ip:port"；"" 表示暂无 peer。
+// seq 是该服务端运行期内自增分配的稳定序号（从 1 开始）；IP 与端口里不会出现 | 或 ;
+
+// 由并行数组拼快照字符串
+func peers_snapshot_str(Array[int] seqs, Array[string] labels): string {
+    int n = if seqs.len() < labels.len() then seqs.len() else labels.len()
+    string snap = ""
+    for 0 : n - 1 to i {
+        if snap != "" { snap = snap + ";" }
+        snap = snap + _str(seqs[i]) + "|" + labels[i]
+    }
+    return snap
+}
+
+// worker 线程发布快照（通道满时丢一条最旧的再发一次，保证 UI 最终能看到最新状态）
+func publish_peers(Channel peerCh, Array[int] seqs, Array[string] labels) {
+    string snap = peers_snapshot_str(seqs, labels)
+    bool sent = false
+    int tries = 0
+    while tries < 2 and not sent {
+        tries += 1
+        try {
+            sent = peerCh.try_send(snap)
+        } catch e {
+            peerCh.try_receive() // 通道满：丢一条最旧的快照后重试
+        }
+    }
+}
+
+// 解包 sendCh 消息 → [targets, data]。
+// 新格式：Array[string]（targets = "*" 全部 / "1,3" 指定 peer 序号）；
+// 兼容旧格式：裸 string 一律按全部处理。非法消息返回 null。
+func unwrap_send_msg(any m): Array[string]? {
+    if m is Array[string] => parts {
+        if parts.len() >= 2 { return [parts[0], parts[1]] }
+        return null
+    }
+    if m is string => s {
+        Array[string] pair = ["*", s]
+        return pair
+    }
+    return null
+}
+
+// 取出并发送本任务待发的消息（最多 n 条），返回取出的条数
+// impl 由各 worker 自己在循环里内联处理（需要访问对应 socket）
+
+// ---------- 线程入口：TCP 服务端（监听 + 多连接 select 复用 + 可广播/定向发送） ----------
+func tcp_server_worker(int id, string bind_ip, int port, Atomic stop, Atomic conns, Atomic rx, Atomic tx, Channel sendCh, Channel rxCh, Channel peerCh) {
+    Socket srv = null
+    try {
+        srv = sockets.listen(bind_ip, port)
+    } catch e {
+        post_event("err", id, "监听 " + bind_ip + ":" + _str(port) + " 失败：" + _str(e))
+        return
+    }
+    if srv == null {
+        post_event("err", id, "监听 " + bind_ip + ":" + _str(port) + " 失败：端口已被占用或无权限")
+        return
+    }
+    post_event("up", id, "已监听 " + bind_ip + ":" + _str(port))
+    Array[Socket] peers = []
+    Array[int] peer_seqs = []      // 与 peers 平行：稳定序号（accept 时自增分配，断开即移除）
+    Array[string] peer_labels = [] // 与 peers 平行："ip:port"（peer_addr/peer_port 实测返回纯净 IPv4）
+    int next_seq = 1
+    while stop.load() == 0 {
+        // 1) 发送队列：消息 = [targets, data]；targets="*" 全发，"1,3" 只发给对应序号的 peer
+        int sentN = 0
+        while sentN < 16 {
+            var m = sendCh.try_receive()
+            if m == null { break }
+            sentN += 1
+            var um = unwrap_send_msg(m)
+            if um != null {
+                string sdata = um[1]
+                bool all = um[0] == "*"
+                Array[int] want = []
+                if not all {
+                    Array[string] tgtParts = strings.split(um[0], ",")
+                    for tgtParts to t {
+                        int v = _int_or(t.trim(), -1)
+                        if v > 0 { want.add(v) }
+                    }
+                }
+                for 0 : peers.len() - 1 to k {
+                    bool hit = all
+                    if not hit {
+                        for want to w {
+                            if w == peer_seqs[k] { hit = true; break }
+                        }
+                    }
+                    if hit {
+                        try {
+                            peers[k].send(sdata)
+                            tx.add(sdata.byte_len())
+                        } catch eS {
+                            print("[netmgr] 服务端发送失败：" + _str(eS) + "\n")
+                        }
+                    }
+                }
+            }
+        }
+        // 2) select 全部 socket（监听 + 已接受连接）
+        Array[Socket] socks = [srv]
+        for peers to pc { socks.add(pc) }
+        var rdy = sockets.select(socks, 50)
+        if rdy.len() == 0 { continue }
+        for rdy to r {
+            if r == srv {
+                Socket c = null
+                try {
+                    c = srv.accept()
+                } catch e2 {
+                    print("[netmgr] accept 失败：" + _str(e2) + "\n")
+                    continue
+                }
+                if c != null {
+                    peers.add(c)
+                    string lbl = ""
+                    try {
+                        lbl = c.peer_addr() + ":" + _str(c.peer_port())
+                    } catch eP {
+                        lbl = "unknown-" + _str(next_seq)
+                    }
+                    peer_seqs.add(next_seq)
+                    peer_labels.add(lbl)
+                    next_seq += 1
+                    conns.add(1)
+                    publish_peers(peerCh, peer_seqs, peer_labels)
+                }
+            } else {
+                int pi = -1
+                for 0 : peers.len() - 1 to k {
+                    if peers[k] == r { pi = k; break }
+                }
+                if pi < 0 { continue }
+                var chunk = peers[pi].recv(16384)
+                if chunk == null or chunk == "" {
+                    try { peers[pi].close() } catch e3 { print("[netmgr] 关闭连接失败：" + _str(e3) + "\n") }
+                    peers.remove(pi)
+                    peer_seqs.remove(pi)
+                    peer_labels.remove(pi)
+                    conns.sub(1)
+                    publish_peers(peerCh, peer_seqs, peer_labels)
+                } eif chunk is string => cs {
+                    rx.add(cs.byte_len())
+                    rxCh.try_send(cs)
+                }
+            }
+        }
+    }
+    for peers to pc {
+        try { pc.close() } catch e4 { print("[netmgr] 关闭连接失败：" + _str(e4) + "\n") }
+    }
+    Array[int] emptySeqs = []
+    Array[string] emptyLabels = []
+    publish_peers(peerCh, emptySeqs, emptyLabels)
+    conns.store(0)
+    try {
+        srv.close()
+    } catch e5 {
+        print("[netmgr] 关闭监听失败：" + _str(e5) + "\n")
+    }
+    post_event("down", id, "")
+}
+
+// ---------- 线程入口：TCP 客户端（connect + 收发） ----------
+func tcp_client_worker(int id, string host, int port, Atomic stop, Atomic conns, Atomic rx, Atomic tx, Channel sendCh, Channel rxCh) {
+    Socket c = null
+    try {
+        c = sockets.connect(host, port)
+    } catch e {
+        post_event("err", id, "连接 " + host + ":" + _str(port) + " 失败：" + _str(e))
+        return
+    }
+    if c == null {
+        string reason = "目标不可达或拒绝连接"
+        if is_unspecified_addr(host) {
+            reason = "无效的目标地址 " + host + "（0.0.0.0 仅用于服务端监听，客户端请填 127.0.0.1 或对端 IP）"
+        }
+        post_event("err", id, "连接 " + host + ":" + _str(port) + " 失败：" + reason)
+        return
+    }
+    conns.add(1)
+    post_event("up", id, "已连接到 " + host + ":" + _str(port))
+    string reason = ""
+    while stop.load() == 0 {
+        int sentN = 0
+        while sentN < 16 {
+            var m = sendCh.try_receive()
+            if m == null { break }
+            sentN += 1
+            var um = unwrap_send_msg(m)
+            if um != null {
+                string sdata = um[1]
+                try {
+                    c.send(sdata)
+                    tx.add(sdata.byte_len())
+                } catch eS {
+                    print("[netmgr] 客户端发送失败：" + _str(eS) + "\n")
+                }
+            }
+        }
+        var rd = sockets.select([c], 50)
+        if rd.len() == 0 { continue }
+        var chunk = c.recv(16384)
+        if chunk == null or chunk == "" {
+            reason = "连接已断开：" + host + ":" + _str(port)
+            break
+        }
+        if chunk is string => cs {
+            rx.add(cs.byte_len())
+            rxCh.try_send(cs)
+        }
+    }
+    try {
+        c.close()
+    } catch e2 {
+        print("[netmgr] 关闭客户端连接失败：" + _str(e2) + "\n")
+    }
+    conns.sub(1)
+    post_event("down", id, reason)
+}
+
+// ---------- 线程入口：UDP 服务端（绑定端口 + recvfrom 收包 + 回发给最近对端） ----------
+func udp_server_worker(int id, string bind_ip, int port, Atomic stop, Atomic conns, Atomic rx, Atomic tx, Channel sendCh, Channel rxCh, Channel peerCh) {
+    Socket s = null
+    try {
+        s = sockets.udp_bind(bind_ip, port)
+    } catch e {
+        post_event("err", id, "绑定 UDP " + bind_ip + ":" + _str(port) + " 失败：" + _str(e))
+        return
+    }
+    if s == null {
+        post_event("err", id, "绑定 UDP " + bind_ip + ":" + _str(port) + " 失败：端口已被占用或无权限")
+        return
+    }
+    post_event("up", id, "已监听 UDP " + bind_ip + ":" + _str(port))
+    string last_ip = ""
+    int last_port = 0
+    while stop.load() == 0 {
+        int sentN = 0
+        while sentN < 16 {
+            var m = sendCh.try_receive()
+            if m == null { break }
+            sentN += 1
+            var um = unwrap_send_msg(m)
+            if um != null {
+                string sdata = um[1]
+                if last_port > 0 {
+                    try {
+                        s.sendto(sdata, last_ip, last_port)
+                        tx.add(sdata.byte_len())
+                    } catch eS {
+                        print("[netmgr] UDP 发送失败：" + _str(eS) + "\n")
+                    }
+                } else {
+                    post_event("warn", id, "UDP 尚无可回发的对端，请先等待对方发来数据")
+                }
+            }
+        }
+        var rdy = sockets.select([s], 50)
+        if rdy.len() == 0 { continue }
+        var r = s.recvfrom(4096)
+        if r == null { continue }
+        if r is Array => pkt {
+            if pkt.len() >= 3 {
+                var d0 = pkt[0]
+                if d0 is string => ds {
+                    rx.add(ds.byte_len())
+                    rxCh.try_send(ds)
+                    var ip0 = pkt[1]
+                    if ip0 is string => ips { last_ip = ips }
+                    last_port = _int_or(_str(pkt[2]), 0)
+                    if last_port > 0 {
+                        // 学到对端：发布快照供 UI 显示「当前对端」（seq 固定 "0"，UDP 无多连接概念）
+                        Array[int] useq = [0]
+                        Array[string] ulab = [last_ip + ":" + _str(last_port)]
+                        publish_peers(peerCh, useq, ulab)
+                    }
+                }
+            }
+        }
+    }
+    try {
+        s.close()
+    } catch e2 {
+        print("[netmgr] 关闭 UDP 监听失败：" + _str(e2) + "\n")
+    }
+    post_event("down", id, "")
+}
+
+// ---------- 线程入口：UDP 客户端（随机本地端口 + 发往 host:port + 收包） ----------
+func udp_client_worker(int id, string host, int port, Atomic stop, Atomic conns, Atomic rx, Atomic tx, Channel sendCh, Channel rxCh) {
+    Socket s = null
+    try {
+        s = sockets.udp_bind("0.0.0.0", 0)
+    } catch e {
+        post_event("err", id, "UDP 客户端创建失败：" + _str(e))
+        return
+    }
+    if s == null {
+        post_event("err", id, "UDP 客户端创建失败：无法分配本地端口")
+        return
+    }
+    int local_port = s.local_port()
+    conns.add(1)
+    post_event("up", id, "UDP 客户端已就绪：本地端口 " + _str(local_port))
+    while stop.load() == 0 {
+        int sentN = 0
+        while sentN < 16 {
+            var m = sendCh.try_receive()
+            if m == null { break }
+            sentN += 1
+            var um = unwrap_send_msg(m)
+            if um != null {
+                string sdata = um[1]
+                try {
+                    s.sendto(sdata, host, port)
+                    tx.add(sdata.byte_len())
+                } catch eS {
+                    print("[netmgr] UDP 客户端发送失败：" + _str(eS) + "\n")
+                }
+            }
+        }
+        var rdy = sockets.select([s], 50)
+        if rdy.len() == 0 { continue }
+        var r = s.recvfrom(4096)
+        if r == null { continue }
+        if r is Array => pkt {
+            if pkt.len() >= 1 {
+                var d0 = pkt[0]
+                if d0 is string => ds {
+                    rx.add(ds.byte_len())
+                    rxCh.try_send(ds)
+                }
+            }
+        }
+    }
+    try {
+        s.close()
+    } catch e2 {
+        print("[netmgr] 关闭 UDP 客户端失败：" + _str(e2) + "\n")
+    }
+    conns.sub(1)
+    post_event("down", id, "")
+}
+
+// ---------- 供 UI 调用的接口 ----------
+
+// 启动一个连接任务；参数非法 / 同 id 已在运行 → false（真实成功与否以 up 事件为准）
+export func start_job(int id, bool server, string proto, string host, int port): bool {
+    ensure_ev()
+    if find_idx(id) >= 0 { return false }
+    if port < 1 or port > 65535 { return false }
+    string p = proto.trim().to_lower()
+    if p != "tcp" and p != "udp" { return false }
+    bool tcp = p == "tcp"
+    string h = host.trim()
+    if server {
+        if h == "" or h.to_lower() == "any ip" { h = "0.0.0.0" }
+        if not looks_ipv4(h) { return false }
+    } else {
+        if h == "" { return false }
+        if is_unspecified_addr(h) { return false }
+    }
+    var stop = threads.atomic(0)
+    var conns = threads.atomic(0)
+    var rx = threads.atomic(0)
+    var tx = threads.atomic(0)
+    var sendCh = threads.channel(SEND_CAP)
+    var rxCh = threads.channel(RX_CAP)
+    var peerCh = threads.channel(PEER_CAP)
+    gIds.add(id)
+    gStops.add(stop)
+    gConns.add(conns)
+    gRx.add(rx)
+    gTx.add(tx)
+    gSendChs.add(sendCh)
+    gRxChs.add(rxCh)
+    gPeerChs.add(peerCh)
+    gPeerLatest.add("")
+    if server {
+        if tcp {
+            threads.start(tcp_server_worker, id, h, port, stop, conns, rx, tx, sendCh, rxCh, peerCh)
+        } else {
+            threads.start(udp_server_worker, id, h, port, stop, conns, rx, tx, sendCh, rxCh, peerCh)
+        }
+    } else {
+        if tcp {
+            threads.start(tcp_client_worker, id, h, port, stop, conns, rx, tx, sendCh, rxCh)
+        } else {
+            threads.start(udp_client_worker, id, h, port, stop, conns, rx, tx, sendCh, rxCh)
+        }
+    }
+    return true
+}
+
+export func stop_job(int id): bool {
+    int idx = find_idx(id)
+    if idx < 0 { return false }
+    gStops[idx].store(1)
+    return true
+}
+
+export func stop_all() {
+    for 0 : gStops.len() - 1 to i { gStops[i].store(1) }
+}
+
+export func has_job(int id): bool {
+    return find_idx(id) >= 0
+}
+
+// TCP 服务端 = 已接受且未断开的客户端数；TCP/UDP 客户端 = 1；UDP 服务端 = 0
+export func conns_of(int id): int {
+    int idx = find_idx(id)
+    if idx < 0 { return 0 }
+    return gConns[idx].load()
+}
+
+export func rx_of(int id): int {
+    int idx = find_idx(id)
+    if idx < 0 { return 0 }
+    return gRx[idx].load()
+}
+
+export func tx_of(int id): int {
+    int idx = find_idx(id)
+    if idx < 0 { return 0 }
+    return gTx[idx].load()
+}
+
+// UI 发送一条消息给该任务（全部目标：TCP 服务端 = 广播；其余 = 唯一目标）
+// 入队成功返回 true；任务不存在 / 队列满 / 空内容 → false
+export func send_data(int id, string data): bool {
+    int idx = find_idx(id)
+    if idx < 0 { return false }
+    if data == "" { return false }
+    Array[string] msg = ["*", data]
+    try {
+        return gSendChs[idx].try_send(msg)
+    } catch e {
+        print("[netmgr] 发送入队失败：" + _str(e) + "\n")
+        return false
+    }
+}
+
+// UI 定向发送：只发给指定 peer 序号的客户端（TCP 服务端用；seqs 为空 → false）
+export func send_data_to(int id, string data, Array[int] seqs): bool {
+    int idx = find_idx(id)
+    if idx < 0 { return false }
+    if data == "" { return false }
+    if seqs.len() == 0 { return false }
+    string targets = _str(seqs[0])
+    for 1 : seqs.len() - 1 to i {
+        targets = targets + "," + _str(seqs[i])
+    }
+    Array[string] msg = [targets, data]
+    try {
+        return gSendChs[idx].try_send(msg)
+    } catch e {
+        print("[netmgr] 定向发送入队失败：" + _str(e) + "\n")
+        return false
+    }
+}
+
+// 服务端 peer 明细快照：每行 [seq字符串, "ip:port"]。
+//   TCP 服务端 = 已连接客户端列表（连接/断开实时增减，seq 为运行期内稳定序号）；
+//   UDP 服务端 = 最近一次发包的对端（seq 固定 "0"）；客户端任务 / 不存在的任务 → []。
+// 实现：排空 worker 的快照通道（Array 跨线程不共享，只能走 Channel），保留最新一条并缓存。
+export func peers_of(int id): Array[Array[string]] {
+    Array[Array[string]] out = []
+    int idx = find_idx(id)
+    if idx < 0 { return out }
+    if idx >= gPeerChs.len() or idx >= gPeerLatest.len() { return out }
+    string last = gPeerLatest[idx]
+    int n = 0
+    while n < 8 {
+        var m = gPeerChs[idx].try_receive()
+        if m == null { break }
+        n += 1
+        if m is string => s { last = s }
+    }
+    gPeerLatest[idx] = last
+    if last == "" { return out }
+    Array[string] pairs = strings.split(last, ";")
+    for pairs to p {
+        if p == "" { continue }
+        Array[string] kv = strings.split(p, "|")
+        if kv.len() >= 2 {
+            Array[string] row = [kv[0], kv[1]]
+            out.add(row)
+        }
+    }
+    return out
+}
+
+// UI 取出该任务已收到的一块数据（无数据返回 null）
+export func poll_rx(int id): string? {
+    int idx = find_idx(id)
+    if idx < 0 { return null }
+    var m = gRxChs[idx].try_receive()
+    if m is string => s { return s }
+    return null
+}
+
+// UI 定时器每拍调用：取一条事件（无事件返回 null）
+export func next_event(): Array[string]? {
+    if gEv == null { return null }
+    var m = gEv.try_receive()
+    if m is Array[string] => a { return a }
+    return null
+}
+
+// 收到 down / err 事件后调用：该 id 的工作线程已退出，从任务表移除
+export func finish_job(int id) {
+    remove_idx(find_idx(id))
+}

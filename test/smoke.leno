@@ -1,0 +1,21 @@
+// 冒烟测试：`leno run test/smoke.leno`
+//
+// 标准库暂无测试框架 ⇒ 直接用内建 `assert_eq` / `assert_true`（失败会报错并中断）。
+// 新加功能时照这个形状加断言即可。
+import strings
+import "../lib/MyDeskTool.leno" as MyDeskTool
+
+main() {
+    // ① 模块能 import（包路径解析正常）
+    MyDeskTool.hello()
+
+    // ② 标准库可用
+    assert_eq(strings.pad_start("7", 2, "0"), "07", "pad_start")
+    assert_eq(strings.split("a,b", ",").len(), 2, "split")
+
+    // ③ 数组方法可用
+    assert_eq([3, 1, 2].sort().join(","), "1,2,3", "sort + join")
+    assert_eq([1, 2, 3].filter(func(int x) { return x > 1 }).len(), 2, "filter")
+
+    print("[PASS] smoke\n")
+}

@@ -1,0 +1,104 @@
+// loghub.leno —— 全局运行日志中心（内存缓冲 + 持久化到 %APPDATA%\NetBridge\logs.json）
+// 行格式：[时间, 级别, 模块, 内容]；级别固定三种："信息" / "警告" / "错误"
+// 各模块在关键动作（启动/停止/保存/删除/错误）时调用 add()，日志页（logsview.leno）读取展示/筛选/导出。
+import dirs
+import files
+import times
+import "./store.leno" as store
+
+const string STORE_NAME = "logs.json"
+const int MAX_ROWS = 500
+
+Array[Array[string]] gLogs = []
+bool gLoaded = false
+
+func ensure_loaded() {
+    if gLoaded { return }
+    gLoaded = true
+    var loaded = store.load_rows(STORE_NAME)
+    if loaded is Array[Array[string]] => rows {
+        for rows to row {
+            if row.len() >= 4 { gLogs.add(row) }
+        }
+        trim()
+    }
+}
+
+func trim() {
+    while gLogs.len() > MAX_ROWS {
+        gLogs.remove(0)
+    }
+}
+
+func flush() {
+    if not store.save_rows(STORE_NAME, gLogs) {
+        print("[loghub] 日志落盘失败\n")
+    }
+}
+
+// 追加一条日志并立即落盘（日志只记录操作/状态事件，频率低）
+export func add(string level, string module, string msg) {
+    ensure_loaded()
+    string ts = times.format(times.now(), "%Y-%m-%d %H:%M:%S")
+    gLogs.add([ts, level, module, msg])
+    trim()
+    flush()
+}
+
+export func count(): int {
+    ensure_loaded()
+    return gLogs.len()
+}
+
+export func count_of(string level): int {
+    ensure_loaded()
+    int n = 0
+    for gLogs to row {
+        if row[1] == level { n += 1 }
+    }
+    return n
+}
+
+// 查询：level 传 "" 或 "全部" 表示不过滤；kw 为空不过滤；返回 [时间, 级别, 模块, 内容] 行（时间正序）
+export func rows_for(string level, string kw): Array[Array[string]] {
+    ensure_loaded()
+    Array[Array[string]] out = []
+    string lv = level.trim()
+    bool byLv = lv != "" and lv != "全部"
+    string k = kw.trim().to_lower()
+    for gLogs to row {
+        if byLv and row[1] != lv { continue }
+        if k != "" and not (row[2].to_lower().has(k) or row[3].to_lower().has(k)) { continue }
+        out.add(row)
+    }
+    return out
+}
+
+export func clear_all() {
+    ensure_loaded()
+    gLogs = []
+    flush()
+}
+
+// 导出为文本文件（%APPDATA%\NetBridge\logs_export.txt），返回文件路径；失败返回 ""
+export func export_txt(): string {
+    ensure_loaded()
+    string body = ""
+    for gLogs to row {
+        body = body + "[" + row[0] + "] [" + row[1] + "] [" + row[2] + "] " + row[3] + "\r\n"
+    }
+    string p = dirs.join(store.data_dir(), "logs_export.txt")
+    try {
+        files.write(p, body)
+        return p
+    } catch e {
+        print("[loghub] 导出失败：" + _str(e) + "\n")
+        return ""
+    }
+}
+
+// 测试辅助：强制重新从磁盘加载（清空内存缓存）
+export func reset_cache() {
+    gLogs = []
+    gLoaded = false
+}

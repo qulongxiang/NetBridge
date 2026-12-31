@@ -1,0 +1,392 @@
+// netmgr 引擎功能测试（无 GUI）：
+//   TCP 服务端 up → 客户端连入 → conns/rx 增长 → 停止 down → 端口释放
+//   TCP 端口重复绑定 → err
+//   TCP 客户端连本地 echo 服务 → up + rx 增长 → 停止 down
+//   TCP 客户端连不存在的端口 → err
+//   UDP 服务端 up → 外部 sendto → rx 增长 → 停止 down
+//   UDP 客户端 up（随机本地端口）
+//   参数校验失败路径
+//   服务端 0.0.0.0 监听 + 客户端 127.0.0.1 连入
+//   双向消息：send_data / poll_rx（TCP 客户端↔服务端、UDP 客户端↔服务端）
+import sockets
+import threads
+import "../src/netmgr.leno" as net
+
+const int TCP_SRV_PORT = 39300
+const int ECHO_PORT    = 39301
+const int UDP_SRV_PORT = 39302
+const int DEAD_PORT    = 39309
+const int WILD_SRV_PORT = 39305
+const int BIDI_PORT      = 39306
+const int UDP_BIDI_PORT  = 39307
+const int PEERS_PORT     = 39308
+
+// 在 ms 毫秒内把某任务收到的数据都拼起来（顺带排空 rx 通道）
+func drain_rx(int id, int ms): string {
+    string out = ""
+    int waited = 0
+    while waited < ms {
+        var c = net.poll_rx(id)
+        while c != null {
+            if c is string => s { out = out + s }
+            c = net.poll_rx(id)
+        }
+        threads.sleep(20)
+        waited += 20
+    }
+    return out
+}
+
+// 排空事件直到拿到 kind + id 匹配的那条（其余事件丢弃）
+func wait_event(int id, string kind, int timeout_ms): Array[string]? {
+    int waited = 0
+    while waited < timeout_ms {
+        var ev = net.next_event()
+        if ev != null {
+            if ev[0] == kind and _int(ev[1]) == id { return ev }
+        }
+        threads.sleep(20)
+        waited += 20
+    }
+    return null
+}
+
+func drain_events() {
+    int n = 0
+    while n < 64 {
+        var ev = net.next_event()
+        if ev == null { break }
+        n += 1
+    }
+}
+
+// 本地 echo 服务（供 TCP 客户端测试用）：accept 一次，先发一段问候，再回显
+func echo_srv(Atomic stop) {
+    Socket s = sockets.listen("127.0.0.1", ECHO_PORT)
+    if s == null { return }
+    while stop.load() == 0 {
+        var rdy = sockets.select([s], 100)
+        if rdy.len() == 0 { continue }
+        Socket c = null
+        try {
+            c = s.accept()
+        } catch e {
+            print("[test] echo accept: " + _str(e) + "\n")
+            continue
+        }
+        if c == null { continue }
+        c.send("welcome-from-echo")
+        while stop.load() == 0 {
+            var rd = sockets.select([c], 100)
+            if rd.len() == 0 { continue }
+            var d = c.recv(4096)
+            if d == null or d == "" { break }
+            c.send(d)
+        }
+        try {
+            c.close()
+        } catch e2 {
+            print("[test] echo close: " + _str(e2) + "\n")
+        }
+        break
+    }
+    try {
+        s.close()
+    } catch e3 {
+        print("[test] echo srv close: " + _str(e3) + "\n")
+    }
+}
+
+// 裸 socket 收数据（供 peer 定向发送测试用：select + recv，收满 ms 毫秒或对端关闭为止）
+func raw_recv(Socket s, int ms): string {
+    string out = ""
+    int waited = 0
+    while waited < ms {
+        var rdy = sockets.select([s], 50)
+        if rdy.len() > 0 {
+            var d = s.recv(4096)
+            if d == null { break }
+            if d is string => ds { out = out + ds }
+        }
+        threads.sleep(20)
+        waited += 20
+    }
+    return out
+}
+
+main() {
+    bool ok_tcp = false
+    bool ok_conflict = false
+    bool ok_cli = false
+    bool ok_cli_err = false
+    bool ok_udp_srv = false
+    bool ok_udp_cli = false
+    bool ok_validate = false
+    bool ok_wild = false
+    bool ok_bidi = false
+    bool ok_bidi_udp = false
+    bool ok_peers = false
+
+    // ---------- 1) TCP 服务端：up → 连接 → rx → 停止 → 端口释放 ----------
+    bool s1 = net.start_job(1, true, "TCP", "127.0.0.1", TCP_SRV_PORT)
+    var up1 = wait_event(1, "up", 3000)
+    Socket cli = sockets.connect("127.0.0.1", TCP_SRV_PORT)
+    threads.sleep(200)
+    int conns1 = net.conns_of(1)
+    cli.send("hello-netmgr")
+    threads.sleep(250)
+    int rx1 = net.rx_of(1)
+    cli.close()
+    threads.sleep(250)
+    int conns1b = net.conns_of(1)
+    net.stop_job(1)
+    var down1 = wait_event(1, "down", 3000)
+    net.finish_job(1)
+    bool has1 = net.has_job(1)
+    // 端口应已释放：能再次 listen
+    Socket probe = null
+    try {
+        probe = sockets.listen("127.0.0.1", TCP_SRV_PORT)
+    } catch e {
+        print("[test] relisten err: " + _str(e) + "\n")
+    }
+    bool released = probe != null
+    if probe != null { probe.close() }
+    ok_tcp = s1 and up1 != null and conns1 == 1 and rx1 == 12 and conns1b == 0 and down1 != null and not has1 and released
+    print("tcp_srv: start=" + _str(s1) + " up=" + _str(up1 != null) + " conns=" + _str(conns1)
+          + " rx=" + _str(rx1) + " conns_after_close=" + _str(conns1b)
+          + " down=" + _str(down1 != null) + " has_job=" + _str(has1) + " released=" + _str(released) + "\n")
+
+    // ---------- 2) TCP 端口重复绑定 → err ----------
+    drain_events()
+    bool s3 = net.start_job(3, true, "TCP", "127.0.0.1", TCP_SRV_PORT)
+    var up3 = wait_event(3, "up", 3000)
+    bool s4 = net.start_job(4, true, "TCP", "127.0.0.1", TCP_SRV_PORT)
+    var err4 = wait_event(4, "err", 3000)
+    net.finish_job(4)
+    net.stop_job(3)
+    var down3 = wait_event(3, "down", 3000)
+    net.finish_job(3)
+    ok_conflict = s3 and up3 != null and s4 and err4 != null and down3 != null
+    print("tcp_conflict: start3=" + _str(s3) + " up3=" + _str(up3 != null) + " start4=" + _str(s4)
+          + " err4=" + _str(err4 != null) + " msg=" + (if err4 != null then err4[2] else "") + "\n")
+
+    // ---------- 3) TCP 客户端连本地 echo 服务 ----------
+    drain_events()
+    var echoStop = threads.atomic(0)
+    threads.start(echo_srv, echoStop)
+    threads.sleep(300)
+    bool s5 = net.start_job(5, false, "TCP", "127.0.0.1", ECHO_PORT)
+    var up5 = wait_event(5, "up", 3000)
+    threads.sleep(300)
+    int rxC = net.rx_of(5)
+    int connsC = net.conns_of(5)
+    net.stop_job(5)
+    var down5 = wait_event(5, "down", 3000)
+    net.finish_job(5)
+    ok_cli = s5 and up5 != null and rxC > 0 and connsC == 1 and down5 != null and not net.has_job(5)
+    print("tcp_client: start=" + _str(s5) + " up=" + _str(up5 != null) + " rx=" + _str(rxC)
+          + " conns=" + _str(connsC) + " down=" + _str(down5 != null) + "\n")
+    echoStop.store(1)
+    threads.sleep(200)
+
+    // ---------- 4) TCP 客户端连不存在的端口 → err ----------
+    drain_events()
+    bool s6 = net.start_job(6, false, "TCP", "127.0.0.1", DEAD_PORT)
+    var err6 = wait_event(6, "err", 3000)
+    net.finish_job(6)
+    ok_cli_err = s6 and err6 != null and not net.has_job(6)
+    print("tcp_client_err: start=" + _str(s6) + " err=" + _str(err6 != null)
+          + " msg=" + (if err6 != null then err6[2] else "") + "\n")
+
+    // ---------- 5) UDP 服务端 ----------
+    drain_events()
+    bool s7 = net.start_job(7, true, "UDP", "127.0.0.1", UDP_SRV_PORT)
+    var up7 = wait_event(7, "up", 3000)
+    Socket sender = sockets.udp_bind("127.0.0.1", 0)
+    sender.sendto("udp-probe", "127.0.0.1", UDP_SRV_PORT)
+    threads.sleep(300)
+    int rx7 = net.rx_of(7)
+    sender.close()
+    net.stop_job(7)
+    var down7 = wait_event(7, "down", 3000)
+    net.finish_job(7)
+    ok_udp_srv = s7 and up7 != null and rx7 == 9 and down7 != null
+    print("udp_srv: start=" + _str(s7) + " up=" + _str(up7 != null) + " rx=" + _str(rx7)
+          + " down=" + _str(down7 != null) + "\n")
+
+    // ---------- 6) UDP 客户端 ----------
+    drain_events()
+    bool s8 = net.start_job(8, false, "UDP", "127.0.0.1", UDP_SRV_PORT)
+    var up8 = wait_event(8, "up", 3000)
+    int conns8 = net.conns_of(8)
+    net.stop_job(8)
+    var down8 = wait_event(8, "down", 3000)
+    net.finish_job(8)
+    ok_udp_cli = s8 and up8 != null and conns8 == 1 and down8 != null
+    print("udp_client: start=" + _str(s8) + " up=" + _str(up8 != null) + " msg="
+          + (if up8 != null then up8[2] else "") + " conns=" + _str(conns8)
+          + " down=" + _str(down8 != null) + "\n")
+
+    // ---------- 7) 参数校验失败路径 ----------
+    bool v1 = not net.start_job(9, true, "TCP", "not-an-ip", 39304)
+    bool v2 = not net.start_job(9, true, "SCTP", "127.0.0.1", 39304)
+    bool v3 = not net.start_job(9, true, "TCP", "127.0.0.1", 70000)
+    bool v4 = not net.start_job(9, false, "TCP", "", 39304)
+    bool v5 = not net.start_job(9, true, "TCP", "127.0.0.1", 0)
+    bool v6 = not net.start_job(9, false, "TCP", "0.0.0.0", 39304)
+    bool v7 = not net.start_job(9, false, "TCP", "::", 39304)
+    ok_validate = v1 and v2 and v3 and v4 and v5 and v6 and v7 and not net.has_job(9)
+    print("validate: badhost=" + _str(v1) + " badproto=" + _str(v2) + " badport=" + _str(v3)
+          + " emptyhost=" + _str(v4) + " zeroport=" + _str(v5)
+          + " cli_0000=" + _str(v6) + " cli_colon=" + _str(v7) + "\n")
+
+    // ---------- 8) 用户场景：服务端 0.0.0.0 监听，客户端 127.0.0.1 连入 ----------
+    drain_events()
+    bool sA = net.start_job(10, true, "TCP", "0.0.0.0", WILD_SRV_PORT)
+    var upA = wait_event(10, "up", 3000)
+    bool sB = net.start_job(11, false, "TCP", "127.0.0.1", WILD_SRV_PORT)
+    var upB = wait_event(11, "up", 3000)
+    threads.sleep(200)
+    int connsB = net.conns_of(11)
+    int connsA = net.conns_of(10)
+    net.stop_job(11)
+    var downB = wait_event(11, "down", 3000)
+    net.finish_job(11)
+    net.stop_job(10)
+    var downA = wait_event(10, "down", 3000)
+    net.finish_job(10)
+    ok_wild = sA and upA != null and sB and upB != null and connsB == 1 and connsA == 1
+              and downB != null and downA != null
+    print("wildcard: srv_start=" + _str(sA) + " srv_up=" + _str(upA != null)
+          + " cli_start=" + _str(sB) + " cli_up=" + _str(upB != null)
+          + " cli_conns=" + _str(connsB) + " srv_conns=" + _str(connsA)
+          + " cli_down=" + _str(downB != null) + " srv_down=" + _str(downA != null) + "\n")
+
+    // ---------- 9) 双向消息 TCP：客户端→服务端 与 服务端→客户端 ----------
+    drain_events()
+    bool s20 = net.start_job(20, true, "TCP", "127.0.0.1", BIDI_PORT)
+    var up20 = wait_event(20, "up", 3000)
+    bool s21 = net.start_job(21, false, "TCP", "127.0.0.1", BIDI_PORT)
+    var up21 = wait_event(21, "up", 3000)
+    threads.sleep(200)
+    bool send_c = net.send_data(21, "ping-from-client")
+    string got_srv = drain_rx(20, 300)
+    bool send_s = net.send_data(20, "pong-from-server")
+    string got_cli = drain_rx(21, 300)
+    int tx21 = net.tx_of(21)
+    int tx20 = net.tx_of(20)
+    bool send_missing = not net.send_data(99, "x")
+    bool empty_rejected = not net.send_data(21, "")
+    net.stop_job(21)
+    var down21 = wait_event(21, "down", 3000)
+    net.finish_job(21)
+    net.stop_job(20)
+    var down20 = wait_event(20, "down", 3000)
+    net.finish_job(20)
+    ok_bidi = s20 and up20 != null and s21 and up21 != null and send_c and send_s
+              and got_srv == "ping-from-client" and got_cli == "pong-from-server"
+              and tx21 == 16 and tx20 == 16 and send_missing and empty_rejected
+              and down21 != null and down20 != null
+    print("bidi_tcp: srv_got=" + got_srv + " cli_got=" + got_cli + " tx21=" + _str(tx21)
+          + " tx20=" + _str(tx20) + " send_missing=" + _str(send_missing)
+          + " empty_rejected=" + _str(empty_rejected) + "\n")
+
+    // ---------- 10) 双向消息 UDP：客户端→服务端 与 服务端→客户端 ----------
+    drain_events()
+    bool s22 = net.start_job(22, true, "UDP", "127.0.0.1", UDP_BIDI_PORT)
+    var up22 = wait_event(22, "up", 3000)
+    bool s23 = net.start_job(23, false, "UDP", "127.0.0.1", UDP_BIDI_PORT)
+    var up23 = wait_event(23, "up", 3000)
+    bool send_u1 = net.send_data(23, "udp-hello")
+    string got_us = drain_rx(22, 400)
+    bool send_u2 = net.send_data(22, "udp-reply")
+    string got_uc = drain_rx(23, 400)
+    net.stop_job(23)
+    var down23 = wait_event(23, "down", 3000)
+    net.finish_job(23)
+    net.stop_job(22)
+    var down22 = wait_event(22, "down", 3000)
+    net.finish_job(22)
+    ok_bidi_udp = s22 and up22 != null and s23 and up23 != null and send_u1 and send_u2
+                  and got_us == "udp-hello" and got_uc == "udp-reply"
+                  and down23 != null and down22 != null
+    print("bidi_udp: srv_got=" + got_us + " cli_got=" + got_uc + "\n")
+
+    // ---------- 11) TCP 服务端 peer 明细 + 定向发送 ----------
+    drain_events()
+    bool s30 = net.start_job(30, true, "TCP", "127.0.0.1", PEERS_PORT)
+    var up30 = wait_event(30, "up", 3000)
+    Socket ca = sockets.connect("127.0.0.1", PEERS_PORT)
+    threads.sleep(250)
+    Socket cb = sockets.connect("127.0.0.1", PEERS_PORT)
+    threads.sleep(350)
+    var ps = net.peers_of(30)
+    bool ok_n2 = false
+    bool ok_lbl = false
+    int seqA = -1
+    int seqB = -1
+    if ps.len() == 2 {
+        ok_n2 = true
+        ok_lbl = ps[0][1] != ps[1][1] and ps[0][0] != ps[1][0]
+        seqA = _int_or(ps[0][0], -1)
+        seqB = _int_or(ps[1][0], -1)
+    }
+    // 定向发送：只给 seqA
+    bool sendA = net.send_data_to(30, "only-a", [seqA])
+    threads.sleep(150)
+    string gotA = raw_recv(ca, 400)
+    string gotB = raw_recv(cb, 200)
+    bool ok_direct = sendA and gotA == "only-a" and gotB == ""
+    // 广播（send_data = 全部）：两个都收到
+    bool sendAllB = net.send_data(30, "to-all")
+    string gotA2 = raw_recv(ca, 400)
+    string gotB2 = raw_recv(cb, 400)
+    bool ok_bcast = sendAllB and gotA2 == "to-all" and gotB2 == "to-all"
+    // 目标含不存在的 seq：不崩溃、只有存在的收到
+    bool sendGhost = net.send_data_to(30, "ghost", [999])
+    string gotA3 = raw_recv(ca, 250)
+    string gotB3 = raw_recv(cb, 250)
+    bool ok_ghost = sendGhost and gotA3 == "" and gotB3 == ""
+    // 混合目标：[seqB, 999] → 只有 B 收到
+    bool sendMix = net.send_data_to(30, "mix", [seqB, 999])
+    threads.sleep(150)
+    string gotA4 = raw_recv(ca, 250)
+    string gotB4 = raw_recv(cb, 400)
+    bool ok_mix = sendMix and gotA4 == "" and gotB4 == "mix"
+    // 空 seqs 拒绝发送
+    bool ok_empty = not net.send_data_to(30, "none", [])
+    // 断开 A：peers_of 剩 1 行
+    ca.close()
+    threads.sleep(350)
+    var ps2 = net.peers_of(30)
+    bool ok_after_close = ps2.len() == 1 and _int_or(ps2[0][0], -1) == seqB
+    cb.close()
+    threads.sleep(300)
+    net.stop_job(30)
+    var down30 = wait_event(30, "down", 3000)
+    net.finish_job(30)
+    bool ok_after_all_close = net.peers_of(30).len() == 0
+    ok_peers = s30 and up30 != null and ok_n2 and ok_lbl and ok_direct and ok_bcast
+               and ok_ghost and ok_mix and ok_empty and ok_after_close and down30 != null
+               and ok_after_all_close
+    string lblDump = ""
+    if ok_n2 {
+        lblDump = " a=" + ps[0][0] + ":" + ps[0][1] + " b=" + ps[1][0] + ":" + ps[1][1]
+    }
+    print("peers_direct: n=" + _str(ps.len()) + lblDump
+          + " seqA=" + _str(seqA) + " seqB=" + _str(seqB)
+          + " ok_n2=" + _str(ok_n2) + " ok_lbl=" + _str(ok_lbl)
+          + " direct(A only)=" + _str(ok_direct) + " bcast=" + _str(ok_bcast)
+          + " ghost=" + _str(ok_ghost) + " mix(B only)=" + _str(ok_mix)
+          + " empty_seq_rejected=" + _str(ok_empty)
+          + " after_close_n1=" + _str(ok_after_close)
+          + " after_close_n0=" + _str(ok_after_all_close) + "\n")
+
+    net.stop_all()
+    threads.sleep(250)
+    drain_events()
+
+    bool pass = ok_tcp and ok_conflict and ok_cli and ok_cli_err and ok_udp_srv and ok_udp_cli and ok_validate and ok_wild and ok_bidi and ok_bidi_udp and ok_peers
+    print("TEST_RESULT=" + (if pass then "PASS" else "FAIL") + "\n")
+}

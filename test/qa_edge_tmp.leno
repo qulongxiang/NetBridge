@@ -1,0 +1,118 @@
+// QA 临时边界测试（不进正式回归集）：
+//   E1) 3 个客户端，定向发给 2 个 → 指定的收到，未指定的收不到
+//   E2) 服务端停止后 send_data_to / send_data 的返回值（stop 后未 finish：入队 true 但无人消费；
+//       finish_job 后 → false）
+//   E3) 服务端重启（同端口重新 start_job）后 seq 从 1 重新分配 → 验证旧勾选 seq 的复用风险
+import sockets
+import threads
+import "../src/netmgr.leno" as net
+
+const int EDGE_PORT = 39320
+
+func drain_events() {
+    int n = 0
+    while n < 128 {
+        var ev = net.next_event()
+        if ev == null { break }
+        n += 1
+    }
+}
+
+func wait_event(int id, string kind, int timeout_ms): Array[string]? {
+    int waited = 0
+    while waited < timeout_ms {
+        var ev = net.next_event()
+        if ev != null {
+            if ev[0] == kind and _int(ev[1]) == id { return ev }
+        }
+        threads.sleep(20)
+        waited += 20
+    }
+    return null
+}
+
+func raw_recv(Socket c, int ms): string {
+    string out = ""
+    int waited = 0
+    while waited < ms {
+        var rdy = sockets.select([c], 20)
+        if rdy.len() == 0 { waited += 20; continue }
+        var chunk = c.recv(4096)
+        if chunk is string => s { out = out + s }
+        waited += 20
+    }
+    return out
+}
+
+main() {
+    drain_events()
+    // ---------- E1: 3 客户端，定向发 2 个 ----------
+    bool s = net.start_job(40, true, "TCP", "127.0.0.1", EDGE_PORT)
+    var up = wait_event(40, "up", 3000)
+    Socket c1 = sockets.connect("127.0.0.1", EDGE_PORT)
+    threads.sleep(200)
+    Socket c2 = sockets.connect("127.0.0.1", EDGE_PORT)
+    threads.sleep(200)
+    Socket c3 = sockets.connect("127.0.0.1", EDGE_PORT)
+    threads.sleep(300)
+    var ps = net.peers_of(40)
+    bool ok3 = ps.len() == 3
+    int q1 = -1
+    int q2 = -1
+    int q3 = -1
+    if ok3 {
+        q1 = _int_or(ps[0][0], -1)
+        q2 = _int_or(ps[1][0], -1)
+        q3 = _int_or(ps[2][0], -1)
+    }
+    // 定向发给前两个
+    bool sent2 = net.send_data_to(40, "pair", [q1, q2])
+    threads.sleep(150)
+    string r1 = raw_recv(c1, 400)
+    string r2 = raw_recv(c2, 400)
+    string r3 = raw_recv(c3, 300)
+    bool ok_pair = sent2 and r1 == "pair" and r2 == "pair" and r3 == ""
+    print("e1_three_clients: n=" + _str(ps.len()) + " q1=" + _str(q1) + " q2=" + _str(q2)
+          + " q3=" + _str(q3) + " pair_to_2=" + _str(ok_pair)
+          + " (r1=" + r1 + " r2=" + r2 + " r3=" + r3 + ")\n")
+
+    // ---------- E2: 停止后发送返回值 ----------
+    net.stop_job(40)
+    var down = wait_event(40, "down", 3000)
+    // down 已发生但 finish_job 未调用：任务仍在表里，入队不报错
+    bool stopQueued = net.send_data_to(40, "late", [q1])
+    bool stopQueuedAll = net.send_data(40, "late-all")
+    net.finish_job(40)
+    bool afterFinish = net.send_data_to(40, "gone", [q1])
+    print("e2_after_stop: down=" + _str(down != null) + " queued_before_finish=" + _str(stopQueued)
+          + " queued_all_before_finish=" + _str(stopQueuedAll)
+          + " rejected_after_finish=" + _str(not afterFinish) + "\n")
+    // 清理残留 socket
+    try { c1.close() } catch e1 { print("[qa] " + _str(e1) + "\n") }
+    try { c2.close() } catch e2 { print("[qa] " + _str(e2) + "\n") }
+    try { c3.close() } catch e3 { print("[qa] " + _str(e3) + "\n") }
+    threads.sleep(200)
+
+    // ---------- E3: 重启后 seq 复用风险 ----------
+    drain_events()
+    bool s2 = net.start_job(41, true, "TCP", "127.0.0.1", EDGE_PORT)
+    var up2 = wait_event(41, "up", 3000)
+    Socket d1 = sockets.connect("127.0.0.1", EDGE_PORT)
+    threads.sleep(250)
+    Socket d2 = sockets.connect("127.0.0.1", EDGE_PORT)
+    threads.sleep(250)
+    var ps2 = net.peers_of(41)
+    string seqDump = ""
+    for ps2 to pr { seqDump = seqDump + pr[0] + "、" }
+    bool seqRestartFrom1 = false
+    if ps2.len() == 2 { seqRestartFrom1 = _int_or(ps2[0][0], -1) == 1 and _int_or(ps2[1][0], -1) == 2 }
+    print("e3_restart_seqs: seqs=" + seqDump + " restart_from_1=" + _str(seqRestartFrom1) + "\n")
+    net.stop_job(41)
+    wait_event(41, "down", 3000)
+    net.finish_job(41)
+    try { d1.close() } catch e4 { print("[qa] " + _str(e4) + "\n") }
+    try { d2.close() } catch e5 { print("[qa] " + _str(e5) + "\n") }
+
+    bool pass = s and up != null and ok3 and ok_pair and down != null and stopQueued and s2 and up2 != null
+    print("TEST_RESULT=" + (if pass then "PASS" else "FAIL") + "\n")
+}

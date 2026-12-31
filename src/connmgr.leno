@@ -1,0 +1,1743 @@
+// connmgr.leno —— 连接管理模块（客户端 / 服务端连接 + 真实 TCP / UDP 连接引擎 + 消息收发）
+// 参考 NetAssistant：连接配置 / 消息记录（文本·十六进制、解码器）/ 发送 / 周期发送 / 导出
+// 连接配置持久化在 %APPDATA%\NetBridge\connmgr.json（见 store.leno），运行态与消息记录不落盘。
+import "SDL3" as SDL3
+import maths
+import strings
+import times
+import files
+import dirs
+import "./netmgr.leno" as net
+import "./store.leno" as store
+import "./loghub.leno" as logh
+import "./settings.leno" as cfg
+use SDL3.(Widget, Window, Label, Button, Edit, ComboBox, HBox, VBox, Badge, ScrollView, OverlayDialog, CheckBox)
+
+struct Conn {
+    int    id       = 0
+    bool   server   = false
+    string proto    = "TCP"
+    string host     = "0.0.0.0"
+    int    port     = 3232
+    string name     = ""
+    string note     = ""
+    bool   running  = false
+    string last_err = ""
+    int    conns    = 0
+    int    rx       = 0
+    int    tx       = 0
+    bool   hex      = false
+    string decoder  = "原始数据"
+}
+
+// 一条消息记录（收发各一条）
+struct Msg {
+    int    jobId = 0
+    string dir   = "接收"
+    string text  = ""
+    string ts    = ""
+    string tgt   = ""   // 发送条目的目标标注：「127.0.0.1:52344」/「全部(2)」/「」（接收为空）
+}
+
+const string STORE_NAME = "connmgr.json"
+
+// 左侧列表 / 右侧详情的几何常量
+//   · 列表项宽由父容器内宽决定（不做硬编码），padding 保证文字不贴圆角、不被选中指示条压住
+//   · 列表 / 详情各自放进 ScrollView ⇒ 条目再多也只在卡片内部滚动，不会顶出 side / detail 矩形
+const float ITEM_H      = 32.0   // 列表项高度
+const float ITEM_PAD_X  = 8.0    // 列表项文字左右内边距（左侧 8px 让开圆角与 3px 选中条）
+const float LIST_GAP    = 4.0    // 列表项间距
+const float SCROLLBAR_W = 8.0    // 列表 / 详情滚动条宽度
+const float LIST_BASIS  = 120.0  // 两个列表的 flex 基准高（剩余空间由 grow:1 均分）
+const float DET_GAP     = 6.0    // 详情的行间距
+const float DET_ROW_H   = 26.0   // 详情属性行高度
+const float DET_METR_H  = 46.0   // 详情指标行高度
+const float METRIC_MIN_W = 120.0 // 指标卡片的 flex 基准宽（三列按 grow:1 均分整行）
+
+Array[Conn] gConns = []
+int gNextId = 1
+int gSel = -1
+bool gPageActive = false
+bool gLoaded = false
+VBox? gClientList = null
+VBox? gServerList = null
+ScrollView? gClientSV = null      // 两个列表的滚动视口（用于把选中项滚进可视范围）
+ScrollView? gServerSV = null
+float gScrollSelY = -1.0          // >= 0 表示待滚动：选中项在列表内容坐标系里的 y
+VBox? gDetail = null
+Label? gSummary = null
+Badge? gBadge = null
+Window? gParent = null
+
+// 详情里的“活数据”标签：tick 里只改文本，不重建整个详情（避免按钮闪烁 / 点击丢失）
+Label? gDetStatus = null
+Label? gDetConns = null
+Label? gDetRx = null
+Label? gDetTx = null
+Label? gDetErr = null
+Button? gDetToggle = null
+
+// ---- 待重启队列：编辑运行中的连接时先停，等 down 后按新参数重启 ----
+Array[int] gRestartIds = []
+Array[int] gRestartUpIds = []
+
+// ---- 新建 / 编辑弹窗状态 ----
+OverlayDialog? gConnDlg = null
+bool gConnDlgOpen = false
+int gEditingId = -1            // -1 = 新建；否则为被编辑连接的 id
+bool gDraftServer = false
+bool gProtoUdpSel = false
+bool gMoreOpen = false
+string gDraftHost = "0.0.0.0"
+string gDraftPort = ""
+string gDraftName = ""
+string gDraftNote = ""
+Edit? gHostEdit = null
+Edit? gPortEdit = null
+Edit? gNameEdit = null
+Edit? gNoteEdit = null
+ComboBox? gRoleCombo = null
+Label? gMoreToggle = null
+VBox? gMoreBox = null
+Button? gProtoTcp = null
+Button? gProtoUdp = null
+
+// ---- 消息记录 / 发送区状态 ----
+const float SEND_H = 62.0
+const float SEND_FOOT_H = 26.0
+
+Array[Msg] gMsgs = []
+bool gEmptyShown = false       // 消息列表当前显示的是占位提示（无消息）
+bool gScrollPending = false    // 下一拍把消息列表滚到底
+int gPeriodicAccMs = 0         // 周期发送累计毫秒
+int gPeriodicPrevMs = 0        // 上次 tick 时间戳（SDL3.getTicks）
+VBox? gMsgList = null
+ScrollView? gMsgSV = null
+Edit? gMsgInput = null
+Edit? gPeriodEdit = null
+CheckBox? gAutoScrollCb = null
+CheckBox? gAutoClearCb = null
+CheckBox? gPeriodicCb = null
+ComboBox? gMsgModeCombo = null
+ComboBox? gDecoderCombo = null
+
+// ---- 发送目标选择（TCP 服务端定向发送） ----
+// gSendAll = true 时发给全部客户端（默认，兼容旧行为）；false 时只发 gTargetSeqs 里勾选的序号。
+// 两者都未选（gSendAll=false 且 gTargetSeqs 空）时点发送 → toast 提示且不发送。
+// 周期发送走 do_send()，自动复用同一目标逻辑。
+bool gSendAll = true
+Array[int] gTargetSeqs = []    // 勾选的 peer 稳定序号（net.peers_of 第 0 列）
+HBox? gPeersRow = null         // 详情区「发送对象」chip 行（TCP 服务端 = 可勾选客户端；UDP 服务端 = 当前对端）
+string gPeersSig = ""          // 上次渲染的 peer 快照签名（变化才重建该行，避免每拍重建闪烁）
+
+// ---- 删除确认弹窗状态 ----
+OverlayDialog? gConfirmDlg = null
+bool gConfirmOpen = false
+int gPendingDelId = -1
+string gConfirmName = ""
+string gConfirmAddr = ""
+string gConfirmWarn = ""
+
+// 0.0.0.0 / :: 是「未指定地址」：只能用于服务端监听，不能作为客户端连接目标
+// （Windows 上 connect 会直接失败 WSAEADDRNOTAVAIL 10049）
+func is_unspecified_host(string h): bool {
+    string t = h.trim().to_lower()
+    return t == "0.0.0.0" or t == "::" or t == "[::]" or t == "0:0:0:0:0:0:0:0"
+}
+
+func new_conn_id(): int {
+    int id = gNextId
+    gNextId += 1
+    return id
+}
+
+func conn_index_by_id(int id): int {
+    for 0 : gConns.len() - 1 to i {
+        if gConns[i].id == id { return i }
+    }
+    return -1
+}
+
+// 供「连接监控」页读取的快照：每行 [名称, 类型, 协议, 地址, 状态, 连接数, 接收字节, 发送字节]
+export func snapshot_rows(): Array[Array[string]] {
+    Array[Array[string]] rows = []
+    for gConns to c {
+        string nm = if c.name != "" then c.name else (c.host + ":" + _str(c.port))
+        Array[string] row = [
+            nm,
+            if c.server then "服务端连接" else "客户端连接",
+            c.proto,
+            c.host + ":" + _str(c.port),
+            if c.running then "运行中" else "已停止",
+            _str(c.conns),
+            _str(c.rx),
+            _str(c.tx)
+        ]
+        rows.add(row)
+    }
+    return rows
+}
+
+func fmt_bytes(int n): string {
+    if n < 1024 { return _str(n) + " B" }
+    if n < 1048576 { return _str(maths.round(n / 1024.0 * 10.0) / 10.0) + " KB" }
+    if n < 1073741824 { return _str(maths.round(n / 1048576.0 * 10.0) / 10.0) + " MB" }
+    return _str(maths.round(n / 1073741824.0 * 100.0) / 100.0) + " GB"
+}
+
+// ==================== 消息记录 / 发送辅助 ====================
+
+func now_ts(): string {
+    return times.format(times.now(), "%H:%M:%S")
+}
+
+func hex2(int b): string {
+    return strings.from_bytes([b]).to_hex()
+}
+
+// 字节串 → "48 65 6C 6C 6F" 形式（大写两位一组）
+func fmt_hex(string s): string {
+    string out = ""
+    for strings.to_bytes(s) to b {
+        out = out + hex2(b).to_upper() + " "
+    }
+    return out.trim()
+}
+
+func is_hex_text(string t): bool {
+    if t.len() == 0 or t.len() % 2 != 0 { return false }
+    for t.to_bytes() to b {
+        bool ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+        if not ok { return false }
+    }
+    return true
+}
+
+// 去掉空白（十六进制输入常带空格/换行）
+func strip_ws(string t): string {
+    string out = ""
+    for t.to_bytes() to b {
+        if b == 32 or b == 9 or b == 10 or b == 13 { continue }
+        out = out + strings.from_bytes([b])
+    }
+    return out
+}
+
+func shorten(string s, int maxBytes): string {
+    if s.byte_len() <= maxBytes { return s }
+    return s.byte_slice(0, maxBytes - 1) + " …(+" + _str(s.byte_len() - maxBytes) + " 字节)"
+}
+
+func json_pad(int n): string {
+    string s = ""
+    for 0 : n - 1 to i { s = s + "  " }
+    return s
+}
+
+// 简易 JSON 美化（只处理 {} [] , : 的换行缩进，不校验合法性；非 {/[ 开头原样返回）
+func pretty_json(string s): string {
+    string t = s.trim()
+    if t.len() < 2 { return s }
+    var f = t.to_bytes()[0]
+    if f != 123 and f != 91 { return s }
+    string out = ""
+    int ind = 0
+    bool inStr = false
+    for t.to_bytes() to b {
+        string ch = strings.from_bytes([b])
+        if b == 34 { inStr = not inStr; out = out + ch; continue }
+        if inStr { out = out + ch; continue }
+        if b == 123 or b == 91 { ind += 1; out = out + ch + "\n" + json_pad(ind) }
+        eif b == 125 or b == 93 { ind -= 1; out = out + "\n" + json_pad(ind) + ch }
+        eif b == 44 { out = out + ",\n" + json_pad(ind) }
+        eif b == 58 { out = out + ": " }
+        eif b == 32 or b == 10 or b == 13 or b == 9 { }
+        else { out = out + ch }
+    }
+    return out
+}
+
+func count_msgs(int jobId): int {
+    int n = 0
+    for gMsgs to m {
+        if m.jobId == jobId { n += 1 }
+    }
+    return n
+}
+
+// 把输入框文本转成待发字节串（不合法返回 null）
+func build_payload(string raw, bool hexMode, string decoder): string? {
+    if hexMode {
+        string clean = strip_ws(raw)
+        if not is_hex_text(clean) { return null }
+        return strings.from_hex(clean)
+    }
+    string s = raw
+    if decoder == "换行符" {
+        if not s.ends_with("\r\n") { s = s + "\r\n" }
+    }
+    return s
+}
+
+func make_msg_label(Msg m): Label {
+    bool hexOn = false
+    string dec = "原始数据"
+    if gSel >= 0 and gSel < gConns.len() {
+        hexOn = gConns[gSel].hex
+        dec = gConns[gSel].decoder
+    }
+    string body = m.text
+    if hexOn { body = fmt_hex(body) }
+    eif dec == "JSON" { body = pretty_json(body) }
+    body = shorten(body, 600)
+    string dirTxt = m.dir
+    if m.dir == "发送" and m.tgt != "" { dirTxt = m.dir + " → " + m.tgt }
+    string txt = "[" + m.ts + "] " + dirTxt + "  " + body
+    bool isTx = m.dir == "发送"
+    return SDL3.createLabel({
+        text: txt, font_size: 12, wrap: true, wrap_w: 620.0,
+        text_color: if isTx then #2563EBFF else #0F172ACC
+    })
+}
+
+// 重建当前选中连接的消息列表（全部）
+func msg_render_all() {
+    if gMsgList is VBox => lv {
+        lv.reset()
+        gEmptyShown = false
+        if gSel < 0 or gSel >= gConns.len() { return }
+        int jobId = gConns[gSel].id
+        bool hasAny = false
+        for gMsgs to m {
+            if m.jobId != jobId { continue }
+            lv.add(make_msg_label(m), {grow: 0, shrink: 0, align: 3})
+            hasAny = true
+        }
+        if not hasAny {
+            lv.add(SDL3.createLabel({text: "暂无消息 —— 启动连接后在下方输入内容并点击「发送」", font_size: 12, text_color: #94A3B8FF}), {grow: 0, shrink: 0})
+            gEmptyShown = true
+        }
+        gScrollPending = true
+    }
+    SDL3.markFrameRedraw()
+}
+
+// 追加一条到当前显示（仅当该消息属于当前选中的连接且页面活跃）
+func msg_append_item(Msg m) {
+    if gMsgList is VBox => lv {
+        if gEmptyShown { lv.reset(); gEmptyShown = false }
+        lv.add(make_msg_label(m), {grow: 0, shrink: 0, align: 3})
+        if gAutoScrollCb is CheckBox => cb {
+            if cb.is_checked() { gScrollPending = true }
+        }
+        SDL3.markFrameRedraw()
+    }
+}
+
+func msg_trim(int jobId) {
+    int maxN = cfg.get_int("msg_max", 300)
+    if maxN < 20 { maxN = 20 }
+    int n = count_msgs(jobId)
+    if n <= maxN + 20 { return }
+    int drop = n - maxN
+    Array[Msg] keep = []
+    for gMsgs to m {
+        if m.jobId == jobId and drop > 0 { drop -= 1; continue }
+        keep.add(m)
+    }
+    gMsgs = keep
+    if gPageActive and gSel >= 0 and gSel < gConns.len() and gConns[gSel].id == jobId {
+        msg_render_all()
+    }
+}
+
+func msg_push(int jobId, string dir, string text) {
+    Msg m = new Msg()
+    m.jobId = jobId
+    m.dir = dir
+    m.text = text
+    m.ts = now_ts()
+    gMsgs.add(m)
+    msg_trim(jobId)
+    if gPageActive and gSel >= 0 and gSel < gConns.len() and gConns[gSel].id == jobId {
+        msg_append_item(m)
+    }
+}
+
+// 发送记录（带目标标注）：dir 固定「发送」，tgt 如「127.0.0.1:52344」或「全部(2)」
+func msg_push_tx(int jobId, string text, string tgt) {
+    Msg m = new Msg()
+    m.jobId = jobId
+    m.dir = "发送"
+    m.text = text
+    m.tgt = tgt
+    m.ts = now_ts()
+    gMsgs.add(m)
+    msg_trim(jobId)
+    if gPageActive and gSel >= 0 and gSel < gConns.len() and gConns[gSel].id == jobId {
+        msg_append_item(m)
+    }
+}
+
+func msg_clear_job(int jobId) {
+    Array[Msg] keep = []
+    for gMsgs to m {
+        if m.jobId != jobId { keep.add(m) }
+    }
+    gMsgs = keep
+    if gPageActive { msg_render_all() }
+}
+
+func set_msg_mode(bool hex) {
+    if gSel < 0 or gSel >= gConns.len() { return }
+    gConns[gSel].hex = hex
+    save_conns()
+    msg_render_all()
+    SDL3.toast(if hex then "消息格式：十六进制" else "消息格式：文本")
+}
+
+func set_msg_decoder(string dec) {
+    if gSel < 0 or gSel >= gConns.len() { return }
+    gConns[gSel].decoder = dec
+    save_conns()
+    msg_render_all()
+    SDL3.toast("解码器：" + dec)
+}
+
+// 发送输入框内容给当前选中的连接（发送按钮 / 周期发送共用）。
+// TCP 服务端按发送目标选择发送：全部客户端（gSendAll）或勾选的若干客户端（gTargetSeqs）；
+//   未勾选任何目标时 toast 提示且不发送。其余类型保持原行为。
+func do_send() {
+    if gSel < 0 or gSel >= gConns.len() { SDL3.toast("请先选择一条连接"); return }
+    Conn c = gConns[gSel]
+    if not c.running or not net.has_job(c.id) { SDL3.toast("连接未运行，请先点「启动」"); return }
+    string raw = ""
+    if gMsgInput is Edit => e { raw = e.get_text() }
+    if raw == "" { SDL3.toast("请输入要发送的消息"); return }
+    var payload = build_payload(raw, c.hex, c.decoder)
+    if payload is string => p {
+        if p == "" { SDL3.toast("发送内容为空"); return }
+        bool ok = false
+        string tgtLabel = ""
+        if c.server and c.proto == "TCP" {
+            // ---- TCP 服务端：按目标选择发送 ----
+            var ps = net.peers_of(c.id)
+            if gSendAll {
+                ok = net.send_data(c.id, p)
+                tgtLabel = "全部(" + _str(ps.len()) + ")"
+            } else {
+                if gTargetSeqs.len() == 0 {
+                    SDL3.toast("请先选择发送对象：点「全部」或勾选具体客户端地址")
+                    return
+                }
+                // 只保留仍然在线的勾选目标；标注用真实 ip:port
+                Array[int] valid = []
+                string lab = ""
+                for gTargetSeqs to sq {
+                    for ps to pr {
+                        if _int_or(pr[0], -1) == sq {
+                            valid.add(sq)
+                            lab = if lab == "" then pr[1] else lab + "," + pr[1]
+                            break
+                        }
+                    }
+                }
+                if valid.len() == 0 {
+                    SDL3.toast("所选客户端均已断开，请重新选择发送对象")
+                    return
+                }
+                tgtLabel = lab
+                ok = net.send_data_to(c.id, p, valid)
+            }
+        } else {
+            // ---- 客户端 / UDP 服务端：行为不变，仅做目标标注 ----
+            ok = net.send_data(c.id, p)
+            if c.server {
+                var pu = net.peers_of(c.id)
+                if pu.len() > 0 { tgtLabel = pu[0][1] }
+            } else {
+                tgtLabel = c.host + ":" + _str(c.port)
+            }
+        }
+        if not ok {
+            SDL3.toast("发送失败：发送队列已满或任务未就绪")
+            logh.add("警告", "连接管理", "发送失败：" + c.host + ":" + _str(c.port))
+            return
+        }
+        msg_push_tx(c.id, p, tgtLabel)
+        if gAutoClearCb is CheckBox => cb {
+            if cb.is_checked() {
+                if gMsgInput is Edit => e2 { e2.set_text("") }
+            }
+        }
+        SDL3.markFrameRedraw()
+    } else {
+        SDL3.toast("十六进制格式错误：请输入偶数字节的 0-9 A-F（可含空格）")
+    }
+}
+
+func clear_cur_msgs() {
+    if gSel < 0 or gSel >= gConns.len() { return }
+    msg_clear_job(gConns[gSel].id)
+    SDL3.toast("已清空当前连接的消息记录")
+}
+
+func export_msgs() {
+    if gSel < 0 or gSel >= gConns.len() { return }
+    Conn c = gConns[gSel]
+    string body = ""
+    int n = 0
+    for gMsgs to m {
+        if m.jobId != c.id { continue }
+        n += 1
+        string line = m.text
+        if c.hex { line = fmt_hex(m.text) }
+        string dirTxt = m.dir
+        if m.dir == "发送" and m.tgt != "" { dirTxt = m.dir + " → " + m.tgt }
+        body = body + "[" + m.ts + "] " + dirTxt + "  " + line + "\r\n"
+    }
+    if n == 0 { SDL3.toast("当前连接暂无消息可导出"); return }
+    string path = dirs.join(store.data_dir(), "messages_" + _str(c.id) + ".txt")
+    try {
+        files.write(path, body)
+        SDL3.toast("已导出 " + _str(n) + " 条消息到：" + path)
+        logh.add("信息", "连接管理", "导出消息记录：" + c.host + ":" + _str(c.port) + "（" + _str(n) + " 条）")
+    } catch e {
+        SDL3.toast("导出失败：" + _str(e))
+    }
+}
+
+// 解析端口文本：必须是 1-65535 的纯整数（"80abc" / "080" / "" 一律非法 → -1）
+func parse_port_text(string t): int {
+    string s = t.trim()
+    if s == "" { return -1 }
+    int p = _int_or(s, -1)
+    if p < 1 or p > 65535 { return -1 }
+    if _str(p) != s { return -1 }
+    return p
+}
+
+// ==================== 持久化 ====================
+
+// 落盘：每行 [id, server(0/1), proto, host, port, name, note]
+func save_conns() {
+    Array[Array[string]] rows = []
+    for gConns to c {
+        Array[string] row = [
+            _str(c.id),
+            if c.server then "1" else "0",
+            c.proto,
+            c.host,
+            _str(c.port),
+            c.name,
+            c.note,
+            if c.hex then "1" else "0",
+            c.decoder
+        ]
+        rows.add(row)
+    }
+    if not store.save_rows(STORE_NAME, rows) {
+        print("[connmgr] 保存失败：" + STORE_NAME + "\n")
+    }
+}
+
+// 加载持久化配置；无文件 / 损坏 → 空列表（连接列表不再有任何假数据）
+func init_conns() {
+    if gLoaded { return }
+    gLoaded = true
+    var loaded = store.load_rows(STORE_NAME)
+    if loaded is Array[Array[string]] => rows {
+        int maxId = 0
+        for rows to row {
+            if row.len() < 7 { continue }
+            Conn c = new Conn()
+            c.id = _int_or(row[0], 0)
+            c.server = row[1] == "1"
+            c.proto = if row[2].to_lower() == "udp" then "UDP" else "TCP"
+            c.host = row[3]
+            c.port = _int_or(row[4], 0)
+            c.name = row[5]
+            c.note = row[6]
+            if row.len() >= 8 { c.hex = row[7] == "1" }
+            if row.len() >= 9 { c.decoder = if row[8] != "" then row[8] else "原始数据" }
+            c.running = false
+            c.last_err = ""
+            c.conns = 0
+            c.rx = 0
+            c.tx = 0
+            gConns.add(c)
+            if c.id > maxId { maxId = c.id }
+        }
+        gNextId = maxId + 1
+        if gNextId < 1 { gNextId = 1 }
+    }
+}
+
+// ==================== 待重启队列辅助 ====================
+
+func add_restart(int id) {
+    for gRestartIds to x {
+        if x == id { return }
+    }
+    gRestartIds.add(id)
+}
+
+func remove_restart(int id): bool {
+    for 0 : gRestartIds.len() - 1 to i {
+        if gRestartIds[i] == id {
+            gRestartIds.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+func add_restart_up(int id) {
+    for gRestartUpIds to x {
+        if x == id { return }
+    }
+    gRestartUpIds.add(id)
+}
+
+func remove_restart_up(int id): bool {
+    for 0 : gRestartUpIds.len() - 1 to i {
+        if gRestartUpIds[i] == id {
+            gRestartUpIds.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+func clear_restart_state(int id) {
+    remove_restart(id)
+    remove_restart_up(id)
+}
+
+// ==================== 列表 / 详情 ====================
+
+func make_conn_item(int idx): Button {
+    Conn c = gConns[idx]
+    bool on = gSel == idx
+    string label = c.host + ":" + _str(c.port) + " [" + c.proto + "]"
+    if c.running { label = "● " + label }
+    // padding: ITEM_PAD_X —— 左对齐文字必须留内边距，否则首字符贴着圆角、还会被 3px 选中条压住
+    // （实测 font_size 12 下 "● 192.168.100.200:65535 [UDP]" 宽 180px，列表内宽 218px ⇒ 放得下）
+    var b = SDL3.createButton({
+        w: 218, h: ITEM_H,
+        padding: ITEM_PAD_X,
+        text: label,
+        font_size: 12, align: "left", radius: 6,
+        bg_color: if on then #DBEAFEFF else #FFFFFFFF,
+        text_color: if c.running then #15803DFF else (if on then #1D4ED8FF else #334155FF)
+    })
+    b.set_select_bar(3, #2563EBFF)
+    b.set_selected(on)
+    b.on_click(func() { select_conn(idx) })
+    return b
+}
+
+func rebuild_lists() {
+    int nc = 0
+    int ns = 0
+    // 选中项在所属列表里的行号（-1 = 没有选中）⇒ 记下它的 y，由 tick_connmgr 滚进视口
+    gScrollSelY = -1.0
+    if gClientList is VBox => cl {
+        cl.reset()
+        for 0 : gConns.len() - 1 to i {
+            if gConns[i].server { continue }
+            if i == gSel { gScrollSelY = _float(nc) * (ITEM_H + LIST_GAP) }
+            cl.add(make_conn_item(i), {grow: 0, shrink: 0, align: 3})
+            nc += 1
+        }
+        if nc == 0 {
+            cl.add(SDL3.createLabel({text: "  暂无客户端连接", font_size: 11}), {grow: 0, shrink: 0})
+        }
+    }
+    if gServerList is VBox => sl {
+        sl.reset()
+        for 0 : gConns.len() - 1 to i {
+            if not gConns[i].server { continue }
+            if i == gSel { gScrollSelY = _float(ns) * (ITEM_H + LIST_GAP) }
+            sl.add(make_conn_item(i), {grow: 0, shrink: 0, align: 3})
+            ns += 1
+        }
+        if ns == 0 {
+            sl.add(SDL3.createLabel({text: "  暂无服务端连接", font_size: 11}), {grow: 0, shrink: 0})
+        }
+    }
+    if gSummary is Label => s {
+        s.set_text("客户端 " + _str(nc) + " · 服务端 " + _str(ns) + " · 点分组右侧 ＋ 新建连接")
+    }
+    refresh_badge()
+}
+
+func refresh_badge() {
+    if gBadge is Badge => b {
+        int running = 0
+        for gConns to c {
+            if c.running { running += 1 }
+        }
+        if running > 0 {
+            b.set_text("● 运行中 " + _str(running) + " 条")
+            b.set_bg_color(#DCFCE7FF)
+            b.set_border_color(#86EFACFF)
+            b.set_text_color(#15803DFF)
+        } else {
+            b.set_text("○ 未启动")
+            b.set_bg_color(#F1F5F9FF)
+            b.set_border_color(#CBD5E1FF)
+            b.set_text_color(#64748BFF)
+        }
+    }
+}
+
+func select_conn(int idx) {
+    gSel = idx
+    rebuild_lists()
+    rebuild_detail()
+    SDL3.markFrameRedraw()
+}
+
+func prop_row(string k, string v): HBox {
+    // h + pad_y:0 ⇒ 内容区 == 行高；子标签 align:1（交叉轴居中）⇒ 不被 HBox 的“自然高超出内容区”告警误报
+    var row = SDL3.createHBox({spacing: 10, h: DET_ROW_H, pad_y: 0})
+    row.add(SDL3.createLabel({text: k, font_size: 13}), {grow: 0, shrink: 0, basis: 96, align: 1})
+    row.add(SDL3.createLabel({text: v, font_size: 13}), {grow: 1, shrink: 1, align: 1})
+    return row
+}
+
+func prop_row_live(string k, Label v): HBox {
+    var row = SDL3.createHBox({spacing: 10, h: DET_ROW_H, pad_y: 0})
+    row.add(SDL3.createLabel({text: k, font_size: 13}), {grow: 0, shrink: 0, basis: 96, align: 1})
+    row.add(v, {grow: 1, shrink: 1, align: 1})
+    return row
+}
+
+// 指标卡片（标题 + 数值），给下方的 3 列实时指标用
+func metric_cell(string title, Label v): VBox {
+    // w: METRIC_MIN_W 只作 flex 基准（真实宽度由 metrics 行按 grow:1 均分）
+    var cell = SDL3.createVBox({w: METRIC_MIN_W, pad_x: 12, pad_y: 4, spacing: 2, h: DET_METR_H,
+                                bg_color: #F8FAFCFF, bg_radius: 8, border: true, border_color: #E2E8F0FF})
+    cell.add(SDL3.createLabel({text: title, font_size: 11}), {grow: 0, shrink: 0})
+    cell.add(v, {grow: 0, shrink: 0})
+    return cell
+}
+
+// 只更新数值/状态文本（不重建控件 ⇒ 不闪烁、不丢点击）
+func update_detail_live() {
+    if gSel < 0 or gSel >= gConns.len() { return }
+    Conn c = gConns[gSel]
+    if gDetStatus is Label => l {
+        l.set_text(if c.running then "● 运行中" else "○ 已停止")
+        l.set_text_color(if c.running then #15803DFF else #64748BFF)
+    }
+    if gDetErr is Label => l {
+        l.set_text(if c.last_err != "" then c.last_err else "-")
+    }
+    if gDetConns is Label => l { l.set_text(_str(c.conns)) }
+    if gDetRx is Label => l { l.set_text(fmt_bytes(c.rx)) }
+    if gDetTx is Label => l { l.set_text(fmt_bytes(c.tx)) }
+    if gDetToggle is Button => b { b.set_text(if c.running then "停止" else "启动") }
+}
+
+// ==================== 发送对象 chip 行（服务端详情区） ====================
+
+// 发送目标重置为「全部」（连接停止 / down / err 时调用）：
+// peer 稳定序号在重启后从 1 重新编号，旧勾选会静默指向重启后的新客户端 ⇒ 必须清空
+func reset_send_targets() {
+    gSendAll = true
+    gTargetSeqs = []
+    if gPageActive { render_peers_row() }
+}
+
+// 「全部」chip：恢复全发模式（默认）
+func select_all_targets() {
+    gSendAll = true
+    gTargetSeqs = []
+    render_peers_row()
+    SDL3.markFrameRedraw()
+}
+
+// 客户端 chip：切换勾选该 peer 序号（一旦勾选具体客户端即退出全发模式；
+// 全部取消勾选后点发送会 toast 提示且不发送）
+func toggle_target(int seq) {
+    bool had = false
+    Array[int] nxt = []
+    for gTargetSeqs to s {
+        if s == seq { had = true } else { nxt.add(s) }
+    }
+    if not had { nxt.add(seq) }
+    gTargetSeqs = nxt
+    gSendAll = false
+    render_peers_row()
+    SDL3.markFrameRedraw()
+}
+
+// 重建「发送对象」chip 行：
+//   TCP 服务端：全部 chip + 每个已连接客户端一个 chip（选中态高亮，点击切换勾选）
+//   UDP 服务端：只读展示当前对端（无对端时提示）
+// 最多展示 5 个客户端 chip，超出显示「共 N 个」，避免 1180x720 默认窗口下溢出
+func render_peers_row() {
+    if gPeersRow is HBox => row {
+        row.reset()
+        if gSel < 0 or gSel >= gConns.len() { return }
+        Conn c = gConns[gSel]
+        if not c.server { return }
+        row.add(SDL3.createLabel({text: "发送对象：", font_size: 12, text_color: #64748BFF}), {grow: 0, shrink: 0, align: 1})
+        if c.proto == "TCP" {
+            var ps = net.peers_of(c.id)
+            var allChip = SDL3.createButton({
+                w: 52, h: 24, text: "全部", font_size: 12, radius: 6,
+                bg_color: if gSendAll then #2563EBFF else #F1F5F9FF,
+                text_color: if gSendAll then #FFFFFFFF else #475569FF
+            })
+            allChip.on_click(func() { select_all_targets() })
+            row.add(allChip, {grow: 0, shrink: 0, align: 3})
+            int shown = 0
+            int maxShow = 5
+            for ps to pr {
+                if shown >= maxShow { break }
+                int seq = _int_or(pr[0], -1)
+                bool on = false
+                for gTargetSeqs to s {
+                    if s == seq { on = true; break }
+                }
+                string ipPort = pr[1]
+                int wChip = 20 + ipPort.len() * 7
+                if wChip < 64 { wChip = 64 }
+                var chip = SDL3.createButton({
+                    w: wChip, h: 24, text: ipPort, font_size: 11, radius: 6, padding: 6,
+                    bg_color: if on then #2563EBFF else #F1F5F9FF,
+                    text_color: if on then #FFFFFFFF else #475569FF
+                })
+                int seqCap = seq
+                chip.on_click(func() { toggle_target(seqCap) })
+                row.add(chip, {grow: 0, shrink: 0, align: 3})
+                shown += 1
+            }
+            if ps.len() == 0 {
+                row.add(SDL3.createLabel({text: "暂无客户端连接", font_size: 11, text_color: #94A3B8FF}), {grow: 0, shrink: 0, align: 1})
+            } eif ps.len() > maxShow {
+                row.add(SDL3.createLabel({text: "…共 " + _str(ps.len()) + " 个客户端（未展示的仍会收到「全部」消息）", font_size: 11, text_color: #94A3B8FF}), {grow: 0, shrink: 0, align: 1})
+            }
+        } else {
+            var pu = net.peers_of(c.id)
+            if pu.len() > 0 {
+                row.add(SDL3.createLabel({text: "当前对端 " + pu[0][1], font_size: 12}), {grow: 0, shrink: 0, align: 1})
+            } else {
+                row.add(SDL3.createLabel({text: "暂无对端（等对方先发包）", font_size: 12, text_color: #94A3B8FF}), {grow: 0, shrink: 0, align: 1})
+            }
+        }
+        SDL3.markFrameRedraw()
+    }
+}
+
+func rebuild_detail() {
+    gDetStatus = null
+    gDetConns = null
+    gDetRx = null
+    gDetTx = null
+    gDetErr = null
+    gDetToggle = null
+    gMsgList = null
+    gMsgSV = null
+    gMsgInput = null
+    gPeriodEdit = null
+    gAutoScrollCb = null
+    gAutoClearCb = null
+    gPeriodicCb = null
+    gMsgModeCombo = null
+    gDecoderCombo = null
+    gPeersRow = null
+    gPeersSig = ""
+    gSendAll = true            // 选中连接变化时重置发送目标为「全部」
+    gTargetSeqs = []
+    gEmptyShown = false
+    gScrollPending = false
+    gPeriodicAccMs = 0
+    gPeriodicPrevMs = 0
+    if gDetail is VBox => d {
+        d.reset()
+        if gSel < 0 or gSel >= gConns.len() {
+            d.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0})
+            d.add(SDL3.createLabel({text: "从左侧选择一条连接查看详情", font_size: 14, align: 1}), {grow: 0, shrink: 0, align: 1})
+            d.add(SDL3.createLabel({text: "也可以点分组右侧的 ＋ 新建客户端 / 服务端连接", font_size: 12, align: 1}), {grow: 0, shrink: 0, align: 1})
+            d.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0})
+            return
+        }
+        Conn c = gConns[gSel]
+        int idx = gSel
+
+        // ---------- 顶部：标题 + 操作按钮（启动 / 编辑 / 删除） ----------
+        var titleRow = SDL3.createHBox({spacing: 8, h: 30, pad_y: 0})
+        titleRow.add(SDL3.createLabel({text: c.host + ":" + _str(c.port) + " [" + c.proto + "]", font_size: 16}), {grow: 1, shrink: 1, align: 1})
+        Button togBtn = SDL3.createButton({w: 68, h: 28, text: if c.running then "停止" else "启动", font_size: 12, type: if c.running then "danger" else "primary"})
+        gDetToggle = togBtn
+        var editBtn = SDL3.createButton({w: 56, h: 28, text: "编辑", font_size: 12})
+        var delBtn = SDL3.createButton({w: 56, h: 28, text: "删除", font_size: 12})
+        togBtn.on_click(func() { toggle_conn(idx) })
+        editBtn.on_click(func() { edit_conn(idx) })
+        delBtn.on_click(func() { delete_conn(idx) })
+        titleRow.add(togBtn, {grow: 0, shrink: 0, align: 3})
+        titleRow.add(editBtn, {grow: 0, shrink: 0, align: 3})
+        titleRow.add(delBtn, {grow: 0, shrink: 0, align: 3})
+        d.add(titleRow, {grow: 0, shrink: 0, basis: 30, align: 3})
+
+        // ---------- 状态行：状态 · 角色 · 最近错误 ----------
+        var infoRow = SDL3.createHBox({spacing: 10, h: 22, pad_y: 0})
+        Label lStatus = SDL3.createLabel({text: "", font_size: 12})
+        gDetStatus = lStatus
+        Label lErr = SDL3.createLabel({text: "-", font_size: 12})
+        gDetErr = lErr
+        infoRow.add(lStatus, {grow: 0, shrink: 0, align: 1})
+        infoRow.add(SDL3.createLabel({text: if c.server then "服务端连接（监听）" else "客户端连接", font_size: 12, text_color: #64748BFF}), {grow: 0, shrink: 0, align: 1})
+        infoRow.add(SDL3.createLabel({text: "最近错误：", font_size: 12, text_color: #64748BFF}), {grow: 0, shrink: 0, align: 1})
+        infoRow.add(lErr, {grow: 1, shrink: 1, align: 1})
+        d.add(infoRow, {grow: 0, shrink: 0, basis: 22, align: 3})
+
+        // ---------- 实时指标（活跃连接 / 接收 / 发送） ----------
+        Label lConns = SDL3.createLabel({text: "0", font_size: 13})
+        gDetConns = lConns
+        Label lRx = SDL3.createLabel({text: "0 B", font_size: 13})
+        gDetRx = lRx
+        Label lTx = SDL3.createLabel({text: "0 B", font_size: 13})
+        gDetTx = lTx
+        var metrics = SDL3.createHBox({spacing: 10, h: DET_METR_H, pad_y: 0})
+        metrics.add(metric_cell("活跃连接", lConns), {grow: 1, shrink: 1, align: 3})
+        metrics.add(metric_cell("接收字节", lRx), {grow: 1, shrink: 1, align: 3})
+        metrics.add(metric_cell("发送字节", lTx), {grow: 1, shrink: 1, align: 3})
+        d.add(metrics, {grow: 0, shrink: 0, basis: DET_METR_H, align: 3})
+
+        // ---------- 发送对象行（仅服务端） ----------
+        // TCP 服务端 = 可勾选客户端 chip（明细 + 定向发送）；UDP 服务端 = 当前对端只读展示
+        if c.server {
+            var peersRow = SDL3.createHBox({spacing: 6, h: 28, pad_y: 0})
+            gPeersRow = peersRow
+            d.add(peersRow, {grow: 0, shrink: 0, basis: 28, align: 3})
+            render_peers_row()
+        }
+
+        // ---------- 消息记录工具条 ----------
+        var msgBar = SDL3.createHBox({spacing: 8, h: 30, pad_y: 0})
+        msgBar.add(SDL3.createLabel({text: "消息记录", font_size: 13}), {grow: 0, shrink: 0, align: 1})
+        CheckBox cbAuto = SDL3.createCheckBox({text: "自动滚动", font_size: 12, box: 16, checked: cfg.get_bool("auto_scroll", true)})
+        gAutoScrollCb = cbAuto
+        msgBar.add(cbAuto, {grow: 0, shrink: 0, align: 1})
+        msgBar.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0})
+        msgBar.add(SDL3.createLabel({text: "格式", font_size: 12, text_color: #64748BFF}), {grow: 0, shrink: 0, align: 1})
+        ComboBox cmbMode = SDL3.createComboBox({w: 88, h: 26, font_size: 12, items: ["文本", "十六进制"]})
+        cmbMode.set_selected(if c.hex then 1 else 0)
+        gMsgModeCombo = cmbMode
+        msgBar.add(cmbMode, {grow: 0, shrink: 0, align: 1})
+        ComboBox cmbDec = SDL3.createComboBox({w: 96, h: 26, font_size: 12, items: ["原始数据", "换行符", "JSON"]})
+        cmbDec.set_selected(if c.decoder == "换行符" then 1 else (if c.decoder == "JSON" then 2 else 0))
+        gDecoderCombo = cmbDec
+        msgBar.add(cmbDec, {grow: 0, shrink: 0, align: 1})
+        var expBtn = SDL3.createButton({w: 54, h: 26, text: "导出", font_size: 12})
+        expBtn.on_click(func() { export_msgs() })
+        var clrBtn = SDL3.createButton({w: 54, h: 26, text: "清空", font_size: 12})
+        clrBtn.on_click(func() { clear_cur_msgs() })
+        msgBar.add(expBtn, {grow: 0, shrink: 0, align: 3})
+        msgBar.add(clrBtn, {grow: 0, shrink: 0, align: 3})
+        d.add(msgBar, {grow: 0, shrink: 0, basis: 30, align: 3})
+        cmbMode.on_change(func(int mi) { set_msg_mode(mi == 1) })
+        cmbDec.on_change(func(int di) { set_msg_decoder(if di == 1 then "换行符" else (if di == 2 then "JSON" else "原始数据")) })
+
+        // ---------- 消息列表（滚动视口 + 内容 VBox） ----------
+        VBox msgBox = SDL3.createVBox({pad_x: 10, pad_y: 8, spacing: 4})
+        gMsgList = msgBox
+        var msgSV = SDL3.createScrollView({w: 400, h: 150, fit_w: true,
+                                           bg_color: #F8FAFCFF, border: true, border_color: #E2E8F0FF, border_alpha: 255,
+                                           radius: 8, bar_w: SCROLLBAR_W, bar_color: #CBD5E1FF, step: 40})
+        msgSV.set_content(msgBox)
+        gMsgSV = msgSV
+        d.add(msgSV, {grow: 1, shrink: 1, basis: 120, align: 3})
+
+        // ---------- 输入区：多行输入 + 发送 ----------
+        var sendRow = SDL3.createHBox({spacing: 8, h: SEND_H, pad_y: 0})
+        gMsgInput = SDL3.createEdit({w: 400, h: SEND_H, font_size: 13, multiline: true, wordWrap: true, placeholder: "输入消息内容…"})
+        var sendBtn = SDL3.createButton({w: 76, h: SEND_H, text: "发送", font_size: 14, type: "primary"})
+        sendBtn.on_click(func() { do_send() })
+        sendRow.add(gMsgInput, {grow: 1, shrink: 1, align: 3})
+        sendRow.add(sendBtn, {grow: 0, shrink: 0, align: 3})
+        d.add(sendRow, {grow: 0, shrink: 0, basis: SEND_H, align: 3})
+
+        // ---------- 发送选项行 ----------
+        var sendFoot = SDL3.createHBox({spacing: 12, h: SEND_FOOT_H, pad_y: 0})
+        CheckBox cbAutoClear = SDL3.createCheckBox({text: "自动清空", font_size: 12, box: 16, checked: cfg.get_bool("auto_clear", false)})
+        gAutoClearCb = cbAutoClear
+        CheckBox cbPeriodic = SDL3.createCheckBox({text: "周期发送", font_size: 12, box: 16, checked: false})
+        gPeriodicCb = cbPeriodic
+        gPeriodEdit = SDL3.createEdit({w: 44, h: 24, font_size: 12, text: "5"})
+        sendFoot.add(cbAutoClear, {grow: 0, shrink: 0, align: 1})
+        sendFoot.add(cbPeriodic, {grow: 0, shrink: 0, align: 1})
+        sendFoot.add(gPeriodEdit, {grow: 0, shrink: 0, align: 1})
+        sendFoot.add(SDL3.createLabel({text: "秒", font_size: 12}), {grow: 0, shrink: 0, align: 1})
+        sendFoot.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0})
+        sendFoot.add(SDL3.createLabel({text: "十六进制按 0-9 A-F 输入；「换行符」发送时自动补 CRLF", font_size: 11, text_color: #94A3B8FF}), {grow: 0, shrink: 0, align: 1})
+        d.add(sendFoot, {grow: 0, shrink: 0, basis: SEND_FOOT_H, align: 3})
+
+        update_detail_live()
+        msg_render_all()
+    }
+}
+
+// ==================== 启停 / 编辑 / 删除 ====================
+
+func toggle_conn(int idx) {
+    if idx < 0 or idx >= gConns.len() { return }
+    Conn c = gConns[idx]
+    if c.running {
+        // 明确停止：取消尚未完成的重启登记，避免 down 事件又把它拉起来
+        clear_restart_state(c.id)
+        if net.has_job(c.id) {
+            net.stop_job(c.id)
+            SDL3.toast("正在停止：" + c.host + ":" + _str(c.port))
+            logh.add("信息", "连接管理", "停止连接：" + c.host + ":" + _str(c.port))
+        } else {
+            // 引擎里已无该任务（例如上次启动失败）⇒ 直接落状态，不等 down 事件
+            c.running = false
+            c.conns = 0
+            rebuild_lists()
+            SDL3.toast("已停止：" + c.host + ":" + _str(c.port))
+            logh.add("信息", "连接管理", "停止连接：" + c.host + ":" + _str(c.port))
+        }
+        if idx == gSel { reset_send_targets() }
+        update_detail_live()
+        return
+    }
+    int p = c.port
+    if p < 1 or p > 65535 { SDL3.toast("端口无效（需 1-65535），无法启动"); return }
+    if c.host.trim() == "" { SDL3.toast("主机地址为空，无法启动"); return }
+    if not c.server and is_unspecified_host(c.host) {
+        c.last_err = "目标 " + c.host.trim() + " 无效（仅用于监听）"
+        update_detail_live()
+        SDL3.toast("无法连接：客户端目标不能是 0.0.0.0，请编辑改为 127.0.0.1 或对端主机 IP")
+        logh.add("警告", "连接管理", "客户端目标地址 " + c.host.trim() + " 无效，已拦截启动")
+        return
+    }
+    if net.has_job(c.id) { SDL3.toast("正在启动中，请稍候…"); return }
+    bool ok = net.start_job(c.id, c.server, c.proto, c.host, p)
+    if not ok {
+        SDL3.toast("启动失败：参数无效或该连接已在运行")
+        logh.add("错误", "连接管理", "启动失败：" + c.host + ":" + _str(c.port) + "（参数无效或已在运行）")
+        return
+    }
+    // 真实成功与否以 up / err 事件为准（不在 UI 里乐观置 running）
+    SDL3.toast("正在启动…")
+    logh.add("信息", "连接管理", "启动" + (if c.server then "服务端" else "客户端") + "：" + c.proto + " " + c.host + ":" + _str(c.port))
+    update_detail_live()
+}
+
+func edit_conn(int idx) {
+    if idx < 0 or idx >= gConns.len() { return }
+    if gParent is Window => w {
+        show_edit_conn_dialog(w, idx)
+    } else {
+        SDL3.toast("界面尚未就绪，请稍后再试")
+    }
+}
+
+// 删除前先弹确认框（防误删；运行中的连接会提示删除将停止）
+func delete_conn(int idx) {
+    if idx < 0 or idx >= gConns.len() { return }
+    Conn c = gConns[idx]
+    gPendingDelId = c.id
+    gConfirmName = if c.name != "" then c.name else (if c.server then "服务端连接" else "客户端连接")
+    gConfirmAddr = c.host + ":" + _str(c.port) + " [" + c.proto + "]"
+    gConfirmWarn = if (c.running or net.has_job(c.id)) then "● 该连接正在运行，删除将立即停止并关闭连接" else ""
+    // 系统设置里可关闭「删除前弹出确认」
+    if not cfg.get_bool("confirm_del", true) {
+        confirm_delete_conn()
+        return
+    }
+    if gParent is Window => w {
+        show_confirm_conn_dlg(w)
+    } else {
+        gPendingDelId = -1
+        SDL3.toast("界面尚未就绪，请稍后再试")
+    }
+}
+
+// 真正执行删除（仅由确认框的「确认删除」调用）
+func confirm_delete_conn() {
+    int id = gPendingDelId
+    gPendingDelId = -1
+    close_confirm_conn_dlg()
+    int i = conn_index_by_id(id)
+    if i < 0 { SDL3.toast("该连接已不存在"); return }
+    Conn c = gConns[i]
+    string nm = c.host + ":" + _str(c.port)
+    if c.running or net.has_job(c.id) { net.stop_job(c.id) }
+    clear_restart_state(c.id)
+    gConns.remove(i)
+    gSel = -1
+    save_conns()
+    rebuild_lists()
+    rebuild_detail()
+    SDL3.toast("已删除连接：" + nm)
+    logh.add("信息", "连接管理", "删除连接：" + nm)
+}
+
+// 把选中项滚进列表视口（在 tick 里做：此时 ScrollView 已按新内容量过 contentH，
+//   否则 contentH 还是上一帧的旧值，ensure_visible 会被 clampScroll 截短）
+func scroll_selected_into_view() {
+    if gScrollSelY < 0.0 { return }
+    if gSel < 0 or gSel >= gConns.len() {
+        gScrollSelY = -1.0
+        return
+    }
+    float need = gScrollSelY + ITEM_H        // 该项底部需要的滚动高度上限
+    bool isSrv = gConns[gSel].server
+    if isSrv {
+        if gServerSV is ScrollView => sv {
+            if sv.get_content_h() >= need - 0.5 {
+                sv.ensure_visible(0.0, gScrollSelY, 1.0, ITEM_H)
+                gScrollSelY = -1.0
+            }
+        }
+    } else {
+        if gClientSV is ScrollView => sv {
+            if sv.get_content_h() >= need - 0.5 {
+                sv.ensure_visible(0.0, gScrollSelY, 1.0, ITEM_H)
+                gScrollSelY = -1.0
+            }
+        }
+    }
+}
+
+// ==================== 定时刷新（主框架每 120ms 调用） ====================
+
+export func tick_connmgr() {
+    bool listDirty = false
+    bool valuesDirty = false
+    int n = 0
+    while n < 32 {
+        var ev = net.next_event()
+        if ev == null { break }
+        n += 1
+        string kind = ev[0]
+        int id = _int_or(ev[1], -1)
+        string msg = ev[2]
+        int i = conn_index_by_id(id)
+        if kind == "up" {
+            if i >= 0 {
+                gConns[i].running = true
+                gConns[i].last_err = ""
+            }
+            listDirty = true
+            valuesDirty = true
+            if remove_restart_up(id) {
+                if gPageActive { SDL3.toast("已保存并重启连接") }
+            } eif gPageActive {
+                SDL3.toast(msg)
+            }
+        } eif kind == "err" {
+            if i >= 0 {
+                gConns[i].running = false
+                gConns[i].conns = 0
+                gConns[i].last_err = msg
+            }
+            clear_restart_state(id)
+            net.finish_job(id)
+            listDirty = true
+            valuesDirty = true
+            if i >= 0 and gSel == i { reset_send_targets() }
+            if gPageActive { SDL3.toast(msg) }
+            logh.add("错误", "连接管理", msg)
+        } eif kind == "down" {
+            if i >= 0 {
+                gConns[i].running = false
+                gConns[i].conns = 0
+                gConns[i].rx = net.rx_of(id)
+                gConns[i].tx = net.tx_of(id)
+                gConns[i].last_err = msg
+            }
+            net.finish_job(id)
+            listDirty = true
+            valuesDirty = true
+            if i >= 0 and gSel == i { reset_send_targets() }
+            if remove_restart(id) {
+                int ri = conn_index_by_id(id)
+                if ri >= 0 {
+                    bool ok = net.start_job(id, gConns[ri].server, gConns[ri].proto,
+                                            gConns[ri].host, gConns[ri].port)
+                    if ok {
+                        add_restart_up(id)
+                    } else {
+                        gConns[ri].running = false
+                        gConns[ri].last_err = "重启失败：参数无效或端口被占用"
+                        remove_restart_up(id)
+                        if gPageActive { SDL3.toast("重启失败：参数无效或端口被占用") }
+                        logh.add("错误", "连接管理", "重启失败：参数无效或端口被占用")
+                    }
+                }
+            } eif msg != "" {
+                if gPageActive { SDL3.toast(msg) }
+                logh.add("警告", "连接管理", msg)
+            }
+        } eif kind == "warn" {
+            if i >= 0 { gConns[i].last_err = msg }
+            valuesDirty = true
+            if gPageActive { SDL3.toast(msg) }
+            logh.add("警告", "连接管理", msg)
+        }
+    }
+    // 接收数据 → 消息记录（每连接每拍最多取 8 块）
+    for 0 : gConns.len() - 1 to i {
+        int jid = gConns[i].id
+        if not net.has_job(jid) { continue }
+        int got = 0
+        while got < 8 {
+            var chunk = net.poll_rx(jid)
+            if chunk == null { break }
+            got += 1
+            if chunk is string => s { msg_push(jid, "接收", s) }
+        }
+    }
+    // 对账：活跃连接数 / 收发字节（只更新数据；页面不活跃时完全不碰控件）
+    for 0 : gConns.len() - 1 to i {
+        Conn c = gConns[i]
+        if not net.has_job(c.id) {
+            if c.conns != 0 {
+                c.conns = 0
+                valuesDirty = true
+            }
+            continue
+        }
+        int cc = net.conns_of(c.id)
+        int rr = net.rx_of(c.id)
+        int tt = net.tx_of(c.id)
+        if c.conns != cc or c.rx != rr or c.tx != tt {
+            c.conns = cc
+            c.rx = rr
+            c.tx = tt
+            valuesDirty = true
+        }
+    }
+    if not gPageActive { return }
+    if listDirty { rebuild_lists() }
+    if valuesDirty { update_detail_live() }
+    // 服务端 peer 明细对账：快照变化时重建 chip 行，并从勾选目标里剔除已断开的序号
+    if gSel >= 0 and gSel < gConns.len() {
+        Conn pc2 = gConns[gSel]
+        if pc2.server and pc2.running and net.has_job(pc2.id) {
+            var psNow = net.peers_of(pc2.id)
+            string sig = ""
+            for psNow to pr { sig = sig + pr[0] + "|" + pr[1] + ";" }
+            if sig != gPeersSig {
+                gPeersSig = sig
+                Array[int] alive = []
+                for psNow to pr2 { alive.add(_int_or(pr2[0], -1)) }
+                Array[int] keep = []
+                for gTargetSeqs to s2 {
+                    for alive to a {
+                        if a == s2 { keep.add(s2); break }
+                    }
+                }
+                gTargetSeqs = keep
+                render_peers_row()
+            }
+        } eif gPeersSig != "" {
+            gPeersSig = ""
+        }
+    }
+    scroll_selected_into_view()
+    // 周期发送（仅当前选中连接在运行时；输入框为空则跳过，不打扰）
+    if gPeriodicCb is CheckBox => pcb {
+        int nowMs = SDL3.getTicks()
+        if gPeriodicPrevMs <= 0 { gPeriodicPrevMs = nowMs }
+        int dt = nowMs - gPeriodicPrevMs
+        gPeriodicPrevMs = nowMs
+        if dt < 0 { dt = 0 }
+        if pcb.is_checked() and gSel >= 0 and gSel < gConns.len() and gConns[gSel].running {
+            gPeriodicAccMs += dt
+            int sec = 5
+            if gPeriodEdit is Edit => pe { sec = _int_or(pe.get_text().trim(), 5) }
+            if sec < 1 { sec = 1 }
+            if gPeriodicAccMs >= sec * 1000 {
+                gPeriodicAccMs = 0
+                string rawIn = ""
+                if gMsgInput is Edit => e { rawIn = e.get_text() }
+                if rawIn != "" { do_send() }
+            }
+        } else {
+            gPeriodicAccMs = 0
+        }
+    }
+    // 自动滚动到底（消息内容高在一帧后才测量到位，未到底则下一拍继续）
+    if gScrollPending and gMsgSV is ScrollView => sv {
+        sv.scroll_to(0.0, sv.get_max_scroll_y())
+        if sv.get_scroll_y() >= sv.get_max_scroll_y() - 1.0 { gScrollPending = false }
+    }
+}
+
+// ==================== 新建 / 编辑连接弹窗 ====================
+
+func ensure_conn_dlg(Window parent): OverlayDialog {
+    if gConnDlg is OverlayDialog => d { return d }
+    OverlayDialog d = SDL3.createOverlayDialog({
+        w: 420, h: 430, title: "新建连接", title_size: 14,
+        scrim: 60, bg_color: #FFFFFFFF, border_color: #E2E8F0FF,
+        text_color: #1E293BFF, dismiss_on_scrim: true, modal: true
+    })
+    d.on_close(func() {
+        gConnDlgOpen = false
+        SDL3.markFrameRedraw()
+    })
+    parent.addOverlayDialog(d)
+    gConnDlg = d
+    return d
+}
+
+func set_proto(bool udp) {
+    gProtoUdpSel = udp
+    if gProtoTcp is Button => b {
+        b.set_bg_color(if udp then #E5E7EBFF else #2563EBFF)
+        b.set_text_color(if udp then #475569FF else #FFFFFFFF)
+    }
+    if gProtoUdp is Button => b {
+        b.set_bg_color(if udp then #2563EBFF else #E5E7EBFF)
+        b.set_text_color(if udp then #FFFFFFFF else #475569FF)
+    }
+    SDL3.markFrameRedraw()
+}
+
+func toggle_more() {
+    if gHostEdit is Edit => e { gDraftHost = e.get_text() }
+    if gPortEdit is Edit => e { gDraftPort = e.get_text() }
+    if gNameEdit is Edit => e { gDraftName = e.get_text() }
+    if gNoteEdit is Edit => e { gDraftNote = e.get_text() }
+    if gRoleCombo is ComboBox => cb { gDraftServer = cb.get_selected() == 1 }
+    gMoreOpen = not gMoreOpen
+    if gConnDlg is OverlayDialog => d {
+        d.set_card(420, if gMoreOpen then 620 else 430)
+        d.set_body(build_conn_body())
+    }
+    SDL3.markFrameRedraw()
+}
+
+func clear_host() {
+    if gHostEdit is Edit => e { e.set_text("") }
+    SDL3.markFrameRedraw()
+}
+
+func close_conn_dlg() {
+    if gConnDlg is OverlayDialog => d { d.hide() }
+    gConnDlgOpen = false
+    SDL3.markFrameRedraw()
+}
+
+// ==================== 删除确认弹窗 ====================
+
+func ensure_confirm_conn_dlg(Window parent): OverlayDialog {
+    if gConfirmDlg is OverlayDialog => d { return d }
+    OverlayDialog d = SDL3.createOverlayDialog({
+        w: 420, h: 250, title: "确认删除", title_size: 14,
+        scrim: 60, bg_color: #FFFFFFFF, border_color: #E2E8F0FF,
+        text_color: #1E293BFF, dismiss_on_scrim: true, modal: true
+    })
+    d.on_close(func() {
+        gConfirmOpen = false
+        gPendingDelId = -1
+        SDL3.markFrameRedraw()
+    })
+    parent.addOverlayDialog(d)
+    gConfirmDlg = d
+    return d
+}
+
+func build_confirm_conn_body(): VBox {
+    var body = SDL3.createVBox({x: 0, y: 0, w: 416, h: 210, pad_x: 20, pad_y: 14, spacing: 8})
+    body.add(SDL3.createLabel({text: "确定删除这条连接吗？", font_size: 14}), {grow: 0, shrink: 0})
+    body.add(SDL3.createLabel({text: "名称：" + gConfirmName, font_size: 12}), {grow: 0, shrink: 0})
+    body.add(SDL3.createLabel({text: "地址：" + gConfirmAddr, font_size: 12}), {grow: 0, shrink: 0})
+    if gConfirmWarn != "" {
+        body.add(SDL3.createLabel({text: gConfirmWarn, font_size: 12}), {grow: 0, shrink: 0})
+    }
+    body.add(SDL3.createVBox({h: 1}), {grow: 1, shrink: 1, basis: 1})
+    var foot = SDL3.createHBox({spacing: 8, h: 32, pad_y: 0})
+    var cancel = SDL3.createButton({w: 84, h: 32, text: "取消", font_size: 13})
+    cancel.on_click(func() { close_confirm_conn_dlg() })
+    var ok = SDL3.createButton({w: 96, h: 32, text: "确认删除", font_size: 13, type: "danger"})
+    ok.on_click(func() { confirm_delete_conn() })
+    foot.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0, align: 1})
+    foot.add(cancel, {grow: 0, shrink: 0, align: 3})
+    foot.add(ok, {grow: 0, shrink: 0, align: 3})
+    body.add(foot, {grow: 0, shrink: 0, basis: 32, align: 3})
+    return body
+}
+
+func show_confirm_conn_dlg(Window parent) {
+    gConfirmOpen = true
+    OverlayDialog ov = ensure_confirm_conn_dlg(parent)
+    ov.set_title("确认删除")
+    ov.set_card(420, 250)
+    ov.set_body(build_confirm_conn_body())
+    ov.show()
+    SDL3.markFrameRedraw()
+}
+
+func close_confirm_conn_dlg() {
+    if gConfirmDlg is OverlayDialog => d { d.hide() }
+    gConfirmOpen = false
+    gPendingDelId = -1
+    SDL3.markFrameRedraw()
+}
+
+func submit_conn() {
+    string host = ""
+    string portRaw = ""
+    if gHostEdit is Edit => e { host = e.get_text().trim() }
+    if gPortEdit is Edit => e { portRaw = e.get_text().trim() }
+    if host == "" { SDL3.toast("请填写主机地址"); return }
+    int p = parse_port_text(portRaw)
+    if p < 0 { SDL3.toast("端口须为 1 - 65535 的整数"); return }
+
+    // 「更多设置」折叠时 gRoleCombo / gNameEdit / gNoteEdit 不存在 ⇒ 一律回退到草稿值
+    bool isServer = gDraftServer
+    if gRoleCombo is ComboBox => cb {
+        if cb.get_selected() == 1 { isServer = true }
+        eif cb.get_selected() == 0 { isServer = false }
+    }
+    string nm = gDraftName
+    if gNameEdit is Edit => e { nm = e.get_text() }
+    string nt = gDraftNote
+    if gNoteEdit is Edit => e { nt = e.get_text() }
+    nm = nm.trim()
+    nt = nt.trim()
+    string proto = if gProtoUdpSel then "UDP" else "TCP"
+
+    // 客户端目标不能是 0.0.0.0（服务端监听地址，connect 必定失败）→ 拦在提交前，不关弹窗
+    if not isServer and is_unspecified_host(host) {
+        SDL3.toast("客户端目标不能是 0.0.0.0，请填 127.0.0.1 或对端 IP")
+        return
+    }
+
+    if gEditingId < 0 {
+        // ---- 新建 ----
+        Conn c = new Conn()
+        c.id = new_conn_id()
+        c.server = isServer
+        c.host = host
+        c.port = p
+        c.proto = proto
+        c.name = if nm != "" then nm else (if isServer then "监听服务端" else "本地客户端")
+        c.note = nt
+        gConns.add(c)
+        gSel = gConns.len() - 1
+        save_conns()
+        close_conn_dlg()
+        rebuild_lists()
+        rebuild_detail()
+        string role_txt = if isServer then "服务端" else "客户端"
+        SDL3.toast("已新建" + role_txt + "：" + c.host + ":" + _str(c.port))
+        logh.add("信息", "连接管理", "新建" + role_txt + "连接：" + c.proto + " " + c.host + ":" + _str(c.port))
+        return
+    }
+
+    // ---- 编辑 ----
+    int eid = gEditingId
+    int i = conn_index_by_id(eid)
+    if i < 0 {
+        close_conn_dlg()
+        rebuild_lists()
+        rebuild_detail()
+        SDL3.toast("该连接已不存在")
+        return
+    }
+    Conn c = gConns[i]
+    c.server = isServer
+    c.host = host
+    c.port = p
+    c.proto = proto
+    c.name = nm
+    c.note = nt
+    save_conns()
+    bool wasRunning = c.running or net.has_job(eid)
+    close_conn_dlg()
+    if wasRunning {
+        if net.has_job(eid) {
+            net.stop_job(eid)
+            add_restart(eid)
+            SDL3.toast("已保存，正在按新配置重启连接…")
+        } else {
+            bool ok = net.start_job(eid, c.server, c.proto, c.host, c.port)
+            if ok {
+                add_restart_up(eid)
+                SDL3.toast("已保存，正在按新配置重启连接…")
+            } else {
+                c.running = false
+                SDL3.toast("已保存，但重启失败：参数无效或端口被占用")
+            }
+        }
+    } else {
+        SDL3.toast("已保存")
+    }
+    logh.add("信息", "连接管理", "保存连接：" + c.proto + " " + c.host + ":" + _str(c.port))
+    rebuild_lists()
+    rebuild_detail()
+}
+
+func build_conn_body(): VBox {
+    var body = SDL3.createVBox({x: 0, y: 0, w: 416, h: if gMoreOpen then 580 else 390, pad_x: 20, pad_y: 12, spacing: 8})
+
+    // 主机地址
+    body.add(SDL3.createLabel({text: "主机地址", font_size: 13}), {grow: 0, shrink: 0})
+    var hostRow = SDL3.createHBox({spacing: 6, h: 34, pad_y: 0})
+    gHostEdit = SDL3.createEdit({w: 350, h: 34, font_size: 13, text: gDraftHost, placeholder: "主机地址"})
+    var clearBtn = SDL3.createButton({w: 30, h: 34, text: "×", font_size: 14, bg_color: #F1F5F9FF, text_color: #64748BFF})
+    clearBtn.on_click(func() { clear_host() })
+    hostRow.add(gHostEdit, {grow: 1, shrink: 1, align: 3})
+    hostRow.add(clearBtn, {grow: 0, shrink: 0, align: 3})
+    body.add(hostRow, {grow: 0, shrink: 0, align: 3})
+    body.add(SDL3.createLabel({text: "客户端：填目标主机 IP，如 127.0.0.1（不能填 0.0.0.0）", font_size: 11}), {grow: 0, shrink: 0})
+    body.add(SDL3.createLabel({text: "服务端：填监听地址，0.0.0.0 = 所有网卡；IPv6 用 ::1 / ::", font_size: 11}), {grow: 0, shrink: 0})
+
+    // 端口
+    body.add(SDL3.createLabel({text: "端口", font_size: 13}), {grow: 0, shrink: 0})
+    gPortEdit = SDL3.createEdit({w: 376, h: 34, font_size: 13, text: gDraftPort, placeholder: "输入 1 - 65535"})
+    body.add(gPortEdit, {grow: 0, shrink: 0, align: 3})
+
+    // 协议
+    body.add(SDL3.createLabel({text: "协议", font_size: 13}), {grow: 0, shrink: 0})
+    var protoRow = SDL3.createHBox({spacing: 8, h: 30, pad_y: 0})
+    gProtoTcp = SDL3.createButton({w: 54, h: 30, text: "TCP", font_size: 12, radius: 6,
+                                   bg_color: if gProtoUdpSel then #E5E7EBFF else #2563EBFF,
+                                   text_color: if gProtoUdpSel then #475569FF else #FFFFFFFF})
+    gProtoUdp = SDL3.createButton({w: 54, h: 30, text: "UDP", font_size: 12, radius: 6,
+                                   bg_color: if gProtoUdpSel then #2563EBFF else #E5E7EBFF,
+                                   text_color: if gProtoUdpSel then #FFFFFFFF else #475569FF})
+    gProtoTcp.on_click(func() { set_proto(false) })
+    gProtoUdp.on_click(func() { set_proto(true) })
+    protoRow.add(gProtoTcp, {grow: 0, shrink: 0, align: 3})
+    protoRow.add(gProtoUdp, {grow: 0, shrink: 0, align: 3})
+    body.add(protoRow, {grow: 0, shrink: 0, basis: 30, align: 3})
+
+    // 更多设置（可折叠）
+    gMoreToggle = SDL3.createLabel({text: if gMoreOpen then "▼ 更多设置" else "▶ 更多设置", font_size: 12})
+    gMoreToggle.on_click(func() { toggle_more() })
+    body.add(gMoreToggle, {grow: 0, shrink: 0})
+
+    if gMoreOpen {
+        gMoreBox = SDL3.createVBox({spacing: 8, h: 150})
+        gMoreBox.add(SDL3.createLabel({text: "连接名称", font_size: 12}), {grow: 0, shrink: 0})
+        gNameEdit = SDL3.createEdit({w: 376, h: 32, font_size: 13, text: gDraftName, placeholder: "可选"})
+        gMoreBox.add(gNameEdit, {grow: 0, shrink: 0, align: 3})
+        gMoreBox.add(SDL3.createLabel({text: "连接角色", font_size: 12}), {grow: 0, shrink: 0})
+        gRoleCombo = SDL3.createComboBox({w: 160, h: 30, font_size: 12, items: ["客户端连接", "服务端连接"]})
+        gRoleCombo.set_selected(if gDraftServer then 1 else 0)
+        gMoreBox.add(gRoleCombo, {grow: 0, shrink: 0})
+        gMoreBox.add(SDL3.createLabel({text: "备注", font_size: 12}), {grow: 0, shrink: 0})
+        gNoteEdit = SDL3.createEdit({w: 376, h: 32, font_size: 13, text: gDraftNote, placeholder: "可选"})
+        gMoreBox.add(gNoteEdit, {grow: 0, shrink: 0, align: 3})
+        body.add(gMoreBox, {grow: 0, shrink: 1, basis: 150})
+    } else {
+        // 折叠时这三个控件不存在：显式置空，避免残留指向已销毁控件的引用
+        gNameEdit = null
+        gNoteEdit = null
+        gRoleCombo = null
+        gMoreBox = null
+    }
+
+    // 底部操作行
+    body.add(SDL3.createVBox({h: 1}), {grow: 1, shrink: 1, basis: 1})
+    var foot = SDL3.createHBox({spacing: 8, h: 32, pad_y: 0})
+    var cancel = SDL3.createButton({w: 72, h: 32, text: "取消", font_size: 13})
+    cancel.on_click(func() { close_conn_dlg() })
+    var ok = SDL3.createButton({w: 72, h: 32, text: "确定", font_size: 13, type: "primary"})
+    ok.on_click(func() { submit_conn() })
+    foot.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0, align: 1})
+    foot.add(cancel, {grow: 0, shrink: 0, align: 3})
+    foot.add(ok, {grow: 0, shrink: 0, align: 3})
+    body.add(foot, {grow: 0, shrink: 0, basis: 32, align: 3})
+    return body
+}
+
+func show_conn_dlg(Window parent, string title) {
+    gConnDlgOpen = true
+    OverlayDialog ov = ensure_conn_dlg(parent)
+    ov.set_title(title)
+    ov.set_card(420, 430)
+    ov.set_body(build_conn_body())
+    ov.show()
+    if gPortEdit is Edit => e { e.focus() }
+    SDL3.markFrameRedraw()
+}
+
+export func is_conn_dialog_open(): bool { return gConnDlgOpen or gConfirmOpen }
+
+export func show_new_conn_dialog(Window parent, bool server) {
+    if gConnDlgOpen { return }
+    gEditingId = -1
+    gDraftServer = server
+    gProtoUdpSel = false
+    gMoreOpen = false
+    gDraftHost = if server then "0.0.0.0" else "127.0.0.1"
+    gDraftPort = ""
+    gDraftName = ""
+    gDraftNote = ""
+    gNameEdit = null
+    gNoteEdit = null
+    gRoleCombo = null
+    gMoreBox = null
+    gMoreToggle = null
+    show_conn_dlg(parent, "新建连接")
+}
+
+export func show_edit_conn_dialog(Window parent, int idx) {
+    if gConnDlgOpen { return }
+    if idx < 0 or idx >= gConns.len() { return }
+    Conn c = gConns[idx]
+    gEditingId = c.id
+    gDraftServer = c.server
+    gProtoUdpSel = c.proto.to_lower() == "udp"
+    gMoreOpen = false
+    gDraftHost = c.host
+    gDraftPort = _str(c.port)
+    gDraftName = c.name
+    gDraftNote = c.note
+    gNameEdit = null
+    gNoteEdit = null
+    gRoleCombo = null
+    gMoreBox = null
+    gMoreToggle = null
+    show_conn_dlg(parent, "编辑连接")
+}
+
+// ==================== 离开页面 / 退出清理 ====================
+
+export func on_leave() {
+    gPageActive = false
+    gClientList = null
+    gServerList = null
+    gClientSV = null
+    gServerSV = null
+    gScrollSelY = -1.0
+    gDetail = null
+    gSummary = null
+    gBadge = null
+    gDetStatus = null
+    gDetConns = null
+    gDetRx = null
+    gDetTx = null
+    gDetErr = null
+    gDetToggle = null
+    // 弹窗挂在 Window 上，不随页面销毁：收起即可（下次 show 会重建 body）
+    if gConnDlgOpen {
+        if gConnDlg is OverlayDialog => d { d.hide() }
+        gConnDlgOpen = false
+    }
+    if gConfirmOpen {
+        if gConfirmDlg is OverlayDialog => d { d.hide() }
+        gConfirmOpen = false
+    }
+    gPendingDelId = -1
+    gHostEdit = null
+    gPortEdit = null
+    gNameEdit = null
+    gNoteEdit = null
+    gRoleCombo = null
+    gMoreBox = null
+    gMoreToggle = null
+    gProtoTcp = null
+    gProtoUdp = null
+    // 消息区控件引用
+    gMsgList = null
+    gMsgSV = null
+    gMsgInput = null
+    gPeriodEdit = null
+    gAutoScrollCb = null
+    gAutoClearCb = null
+    gPeriodicCb = null
+    gMsgModeCombo = null
+    gDecoderCombo = null
+    gPeersRow = null
+    gPeersSig = ""
+    gSendAll = true
+    gTargetSeqs = []
+    gScrollPending = false
+    gEmptyShown = false
+}
+
+export func stop_all() {
+    net.stop_all()
+}
+
+// ==================== 页面构建 ====================
+
+export func build_connmgr(Window parent): Widget {
+    gParent = parent
+    init_conns()
+    var root = SDL3.createVBox({pad_x: 18, pad_y: 14, spacing: 12})
+
+    // ---- 页头 ----
+    var header = SDL3.createHBox({spacing: 10, h: 56, pad_y: 0})
+    var hMain = SDL3.createVBox({spacing: 3, pad_y: 0})
+    hMain.add(SDL3.createLabel({text: "连接管理", font_size: 18}), {grow: 0, shrink: 0})
+    hMain.add(SDL3.createLabel({text: "创建客户端 / 服务端连接，支持 TCP 与 UDP", font_size: 12}), {grow: 0, shrink: 0})
+    header.add(hMain, {grow: 1, shrink: 0, align: 1})
+    gBadge = SDL3.createBadge({text: "○ 未启动", bg_color: #F1F5F9FF, border_color: #CBD5E1FF, text_color: #64748BFF})
+    header.add(gBadge, {grow: 0, shrink: 0, align: 3})
+    root.add(header, {grow: 0, shrink: 0, basis: 56, align: 3})
+
+    // ---- 主体：左侧分组列表 + 右侧详情 ----
+    var main = SDL3.createHBox({spacing: 14})
+
+    // 左侧卡片：高度由 main 交叉轴拉伸决定（align:3）；两个分组列表各自放进 ScrollView，
+    //   flex 均分剩余高度 ⇒ 条目任意多都只在列表内部滚动，绝不会顶出卡片、压到页脚
+    var side = SDL3.createVBox({w: 250, pad_x: 12, pad_y: 12, spacing: 8,
+                                bg_color: #F8FAFCFF, bg_radius: 10, border: true, border_color: #E2E8F0FF})
+
+    var cHead = SDL3.createHBox({spacing: 6, h: 28, pad_y: 0})
+    cHead.add(SDL3.createLabel({text: "客户端连接", font_size: 13}), {grow: 1, shrink: 0, align: 1})
+    var cPlus = SDL3.createButton({w: 26, h: 24, text: "＋", font_size: 13, bg_color: #FFFFFFFF, text_color: #2563EBFF})
+    cPlus.on_click(func() { show_new_conn_dialog(parent, false) })
+    cHead.add(cPlus, {grow: 0, shrink: 0, align: 1})
+    cHead.add(SDL3.createLabel({text: "⌄", font_size: 12}), {grow: 0, shrink: 0, align: 1})
+    side.add(cHead, {grow: 0, shrink: 0, align: 3})
+
+    VBox clBox = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: LIST_GAP})
+    gClientList = clBox
+    var cListSV = SDL3.createScrollView({w: 226, h: LIST_BASIS, fit_w: true,
+                                         bg_color: #F8FAFCFF, border: false, radius: 0,
+                                         bar_w: SCROLLBAR_W, bar_color: #CBD5E1FF, step: ITEM_H + LIST_GAP})
+    cListSV.set_content(clBox)
+    gClientSV = cListSV
+    side.add(cListSV, {grow: 1, shrink: 1, align: 3, basis: LIST_BASIS})
+
+    side.add(SDL3.createSeparator({h: 1}), {grow: 0, shrink: 0})
+
+    var sHead = SDL3.createHBox({spacing: 6, h: 28, pad_y: 0})
+    sHead.add(SDL3.createLabel({text: "服务端连接", font_size: 13}), {grow: 1, shrink: 0, align: 1})
+    var sPlus = SDL3.createButton({w: 26, h: 24, text: "＋", font_size: 13, bg_color: #FFFFFFFF, text_color: #2563EBFF})
+    sPlus.on_click(func() { show_new_conn_dialog(parent, true) })
+    sHead.add(sPlus, {grow: 0, shrink: 0, align: 1})
+    sHead.add(SDL3.createLabel({text: "⌄", font_size: 12}), {grow: 0, shrink: 0, align: 1})
+    side.add(sHead, {grow: 0, shrink: 0, align: 3})
+
+    VBox slBox = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: LIST_GAP})
+    gServerList = slBox
+    var sListSV = SDL3.createScrollView({w: 226, h: LIST_BASIS, fit_w: true,
+                                         bg_color: #F8FAFCFF, border: false, radius: 0,
+                                         bar_w: SCROLLBAR_W, bar_color: #CBD5E1FF, step: ITEM_H + LIST_GAP})
+    sListSV.set_content(slBox)
+    gServerSV = sListSV
+    side.add(sListSV, {grow: 1, shrink: 1, align: 3, basis: LIST_BASIS})
+    main.add(side, {grow: 0, shrink: 0, align: 3})
+
+    // 右侧：连接详情 + 消息记录 + 发送输入区（外层固定卡片；消息列表内部滚动）
+    VBox dBox = SDL3.createVBox({pad_x: 18, pad_y: 10, spacing: 8,
+                                  bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF})
+    gDetail = dBox
+    main.add(dBox, {grow: 1, shrink: 1, align: 3})
+    root.add(main, {grow: 1, shrink: 1})
+
+    gSummary = SDL3.createLabel({text: "", font_size: 12})
+    root.add(gSummary, {grow: 0, shrink: 0})
+    gPageActive = true
+    rebuild_lists()
+    rebuild_detail()
+    return root
+}

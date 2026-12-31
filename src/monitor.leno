@@ -1,0 +1,318 @@
+// monitor.leno —— 连接监控模块（主工具的一个功能子模块）
+// 汇总「连接管理」（connmgr）与「端口映射」（portmap）的快照，展示运行状态、连接数、
+// 累计流量与实时速率曲线；只读快照，不持有任何引擎 / 线程资源。
+import "SDL3" as SDL3
+import maths
+import times
+import "./connmgr.leno" as cm
+import "./portmap.leno" as pm
+use SDL3.(Widget, Window, Table, Label, HBox, VBox, Badge, LineChart)
+
+// 采样参数：主框架每 120ms 调一次 tick_monitor，这里节流到 ≥500ms 才真正刷新 / 采样
+const int SAMPLE_MS = 500
+const int HIST_MAX = 30          // 最近 30 个采样点 ≈ 15 秒窗口
+
+bool gPageActive = false
+Table? gTable = null
+Badge? gBadge = null
+Label? gStatRun = null
+Label? gStatConns = null
+Label? gStatRx = null
+Label? gStatTx = null
+Label? gStatRate = null
+Label? gFoot = null
+LineChart? gChart = null
+
+// ---- 采样历史（速率曲线）----
+Array[string] gHistLabels = []
+Array[float] gHistVals = []
+int gLastRefreshMs = 0           // 上次成功刷新的毫秒时刻（SDL3.getTicks）
+int gLastSampleMs = 0            // 上次采样的毫秒时刻（0 = 尚无采样）
+int gPrevRx = 0                  // 上次采样时的总接收字节
+int gPrevTx = 0                  // 上次采样时的总发送字节
+
+// ---- 逐行速率簿记：键 =「索引+名称+类型」----
+struct RowTrack {
+    string key    = ""
+    int    rx     = 0
+    int    tx     = 0
+    int    lastMs = 0
+    float  rate   = 0.0
+}
+Array[RowTrack] gTracks = []
+
+func fmt_bytes(int n): string {
+    if n < 1024 { return _str(n) + " B" }
+    if n < 1048576 { return _str(maths.round(n / 1024.0 * 10.0) / 10.0) + " KB" }
+    if n < 1073741824 { return _str(maths.round(n / 1048576.0 * 10.0) / 10.0) + " MB" }
+    return _str(maths.round(n / 1073741824.0 * 100.0) / 100.0) + " GB"
+}
+
+// 字节/秒 → "x B/s" / "x.x KB/s" / "x.x MB/s"
+func fmt_rate(float bps): string {
+    if bps < 0.0 { bps = 0.0 }
+    if bps < 1024.0 { return _str(_int(bps)) + " B/s" }
+    if bps < 1048576.0 { return _str(maths.round(bps / 1024.0 * 10.0) / 10.0) + " KB/s" }
+    return _str(maths.round(bps / 1048576.0 * 10.0) / 10.0) + " MB/s"
+}
+
+// 取某行上次的采样记录（找不到返回 null）
+func find_track(string key): RowTrack? {
+    for gTracks to t {
+        if t.key == key { return t }
+    }
+    return null
+}
+
+// ==================== 采样 + 刷新 ====================
+
+func refresh_all() {
+    int now = SDL3.getTicks()
+    gLastRefreshMs = now
+
+    // 合并两份快照：连接管理在前，端口映射在后（保持拼接顺序）
+    Array[Array[string]] rows = []
+    Array[Array[string]] cmRows = cm.snapshot_rows()
+    for cmRows to r { rows.add(r) }
+    Array[Array[string]] pmRows = pm.snapshot_rows()
+    for pmRows to r { rows.add(r) }
+
+    int running = 0
+    int totalConns = 0
+    int totalRx = 0
+    int totalTx = 0
+    Array[Array[string]] view = []
+    Array[RowTrack] nextTracks = []
+
+    for 0 : rows.len() - 1 to i {
+        Array[string] r = rows[i]
+        if r.len() < 8 { continue }
+        string name = r[0]
+        string kind = r[1]
+        string proto = r[2]
+        string addr = r[3]
+        string st = r[4]
+        int conns = _int_or(r[5], 0)
+        int rx = _int_or(r[6], 0)
+        int tx = _int_or(r[7], 0)
+        if st == "运行中" { running += 1 }
+        totalConns += conns
+        totalRx += rx
+        totalTx += tx
+
+        string key = _str(i) + "|" + name + "|" + kind
+        RowTrack tr = new RowTrack()
+        tr.key = key
+        tr.rx = rx
+        tr.tx = tx
+        tr.lastMs = now
+        float rate = 0.0
+        var old = find_track(key)
+        if old is RowTrack => o {
+            int dtMs = now - o.lastMs
+            if dtMs > 0 {
+                int d = (rx - o.rx) + (tx - o.tx)
+                if d < 0 { d = 0 }   // 计数器重置 / 任务重建：本次增量按 0 计
+                rate = _float(d) / (_float(dtMs) / 1000.0)
+            }
+        }
+        tr.rate = rate
+        nextTracks.add(tr)
+
+        Array[string] vr = [
+            name,
+            kind,
+            proto,
+            addr,
+            st,
+            _str(conns),
+            fmt_bytes(rx),
+            fmt_bytes(tx),
+            fmt_rate(rate)
+        ]
+        view.add(vr)
+    }
+    gTracks = nextTracks
+
+    // 总速率（KB/s）：(总接收 + 总发送 增量) / dt / 1024
+    float totalRateBytes = 0.0
+    if gLastSampleMs > 0 {
+        int dtMs = now - gLastSampleMs
+        if dtMs > 0 {
+            int dtotal = (totalRx - gPrevRx) + (totalTx - gPrevTx)
+            if dtotal < 0 { dtotal = 0 }
+            totalRateBytes = _float(dtotal) / (_float(dtMs) / 1000.0)
+        }
+    }
+    gPrevRx = totalRx
+    gPrevTx = totalTx
+    gLastSampleMs = now
+
+    // ---- 速率曲线：滚动保留最近 HIST_MAX 个点 ----
+    gHistLabels.add(times.format(times.now(), "%H:%M:%S"))
+    gHistVals.add(totalRateBytes / 1024.0)
+    while gHistLabels.len() > HIST_MAX {
+        gHistLabels.remove(0)
+        gHistVals.remove(0)
+    }
+    if gChart is LineChart => ch {
+        Array[string] labs = []
+        for gHistLabels to lab { labs.add(lab) }
+        Array[float] vals = []
+        for gHistVals to v { vals.add(v) }
+        Array[Array[float]] series = [vals]
+        Array[string] names = ["总速率"]
+        ch.set_data(labs, series, names)
+    }
+
+    // ---- 表格 ----
+    if gTable is Table => t {
+        t.set_rows(view)
+        // set_rows 清空单元格颜色；按显示行（sort 之后）的「状态」列重新着色
+        for 0 : t.row_count() - 1 to d {
+            if t.get_cell(d, 4) == "运行中" {
+                t.set_cell_fg(d, 4, #16A34AFF)
+            } else {
+                t.set_cell_fg(d, 4, #94A3B8FF)
+            }
+        }
+    }
+
+    // ---- 统计卡片 ----
+    if gStatRun is Label => l { l.set_text(_str(running) + " / " + _str(view.len())) }
+    if gStatConns is Label => l { l.set_text(_str(totalConns)) }
+    if gStatRx is Label => l { l.set_text(fmt_bytes(totalRx)) }
+    if gStatTx is Label => l { l.set_text(fmt_bytes(totalTx)) }
+    if gStatRate is Label => l { l.set_text("速率 " + fmt_rate(totalRateBytes)) }
+
+    // ---- 页头徽标 ----
+    if gBadge is Badge => b {
+        if running > 0 {
+            b.set_text("● 运行中 " + _str(running) + " 项")
+            b.set_bg_color(#DCFCE7FF)
+            b.set_border_color(#86EFACFF)
+            b.set_text_color(#15803DFF)
+        } else {
+            b.set_text("○ 未运行")
+            b.set_bg_color(#F1F5F9FF)
+            b.set_border_color(#CBD5E1FF)
+            b.set_text_color(#64748BFF)
+        }
+    }
+
+    // ---- 底部状态 ----
+    if gFoot is Label => f {
+        f.set_text("共 " + _str(view.len()) + " 项任务 · 活跃连接 " + _str(totalConns) + " · 采样间隔 0.5s")
+    }
+}
+
+// 主框架每 120ms 调一次；页面不活跃直接返回，活跃时内部节流到 ≥500ms 刷新
+export func tick_monitor() {
+    if not gPageActive { return }
+    int now = SDL3.getTicks()
+    int since = now - gLastRefreshMs
+    if since >= 0 and since < SAMPLE_MS { return }
+    refresh_all()
+}
+
+// 离开本页时清掉所有全局控件引用（页面重建时 build_monitor 会重新赋值）。
+// 注意：LineChart 不在这里 dispose —— 它随页面容器 slot.reset() 的递归 dispose 释放字体；
+// 这里只置空引用，避免 tick_monitor 之后踩到已销毁控件。
+export func on_leave() {
+    gPageActive = false
+    gTable = null
+    gBadge = null
+    gStatRun = null
+    gStatConns = null
+    gStatRx = null
+    gStatTx = null
+    gStatRate = null
+    gFoot = null
+    gChart = null
+    gLastRefreshMs = 0
+}
+
+export func build_monitor(Window parent): Widget {
+    // 重置本次进入页面的采样状态（首次采样速率显示 0 B/s）
+    gTracks = []
+    gHistLabels = []
+    gHistVals = []
+    gLastRefreshMs = 0
+    gLastSampleMs = 0
+    gPrevRx = 0
+    gPrevTx = 0
+
+    var root = SDL3.createVBox({pad_x: 18, pad_y: 14, spacing: 12})
+
+    // ---- 页头 ----
+    var header = SDL3.createHBox({spacing: 10, h: 56, pad_y: 0})
+    var hMain = SDL3.createVBox({spacing: 3, pad_y: 0})
+    hMain.add(SDL3.createLabel({text: "连接监控", font_size: 18}), {grow: 0, shrink: 0})
+    hMain.add(SDL3.createLabel({text: "实时查看端口映射与连接的连接数、流量与速率", font_size: 12}), {grow: 0, shrink: 0})
+    header.add(hMain, {grow: 1, shrink: 0, align: 1})
+    gBadge = SDL3.createBadge({text: "○ 未运行", bg_color: #F1F5F9FF, border_color: #CBD5E1FF, text_color: #64748BFF})
+    header.add(gBadge, {grow: 0, shrink: 0, align: 3})
+    root.add(header, {grow: 0, shrink: 0, basis: 56, align: 3})
+
+    // ---- 统计卡片行 ----
+    var stats = SDL3.createHBox({spacing: 10, h: 82, pad_y: 0})
+    gStatRun = SDL3.createLabel({text: "0 / 0", font_size: 20})
+    gStatConns = SDL3.createLabel({text: "0", font_size: 20})
+    gStatRx = SDL3.createLabel({text: "0 B", font_size: 20})
+    gStatTx = SDL3.createLabel({text: "0 B", font_size: 20})
+    gStatRate = SDL3.createLabel({text: "速率 0 B/s", font_size: 11})
+
+    var c1 = SDL3.createVBox({pad_x: 14, pad_y: 10, spacing: 2, bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF, h: 82})
+    c1.add(SDL3.createLabel({text: "运行任务", font_size: 12}), {grow: 0, shrink: 0})
+    c1.add(gStatRun, {grow: 0, shrink: 0})
+    c1.add(SDL3.createLabel({text: "运行中 / 总数", font_size: 11}), {grow: 0, shrink: 0})
+
+    var c2 = SDL3.createVBox({pad_x: 14, pad_y: 10, spacing: 2, bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF, h: 82})
+    c2.add(SDL3.createLabel({text: "活跃连接", font_size: 12}), {grow: 0, shrink: 0})
+    c2.add(gStatConns, {grow: 0, shrink: 0})
+    c2.add(SDL3.createLabel({text: "实时连接总数", font_size: 11}), {grow: 0, shrink: 0})
+
+    var c3 = SDL3.createVBox({pad_x: 14, pad_y: 10, spacing: 2, bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF, h: 82})
+    c3.add(SDL3.createLabel({text: "总接收", font_size: 12}), {grow: 0, shrink: 0})
+    c3.add(gStatRx, {grow: 0, shrink: 0})
+    c3.add(SDL3.createLabel({text: "累计接收字节", font_size: 11}), {grow: 0, shrink: 0})
+
+    var c4 = SDL3.createVBox({pad_x: 14, pad_y: 10, spacing: 2, bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF, h: 82})
+    c4.add(SDL3.createLabel({text: "总发送", font_size: 12}), {grow: 0, shrink: 0})
+    c4.add(gStatTx, {grow: 0, shrink: 0})
+    c4.add(gStatRate, {grow: 0, shrink: 0})
+
+    stats.add(c1, {grow: 1, shrink: 0, align: 3})
+    stats.add(c2, {grow: 1, shrink: 0, align: 3})
+    stats.add(c3, {grow: 1, shrink: 0, align: 3})
+    stats.add(c4, {grow: 1, shrink: 0, align: 3})
+    root.add(stats, {grow: 0, shrink: 0, basis: 82, align: 3})
+
+    // ---- 速率曲线（固定高 130，宽度随 VBox 铺满）----
+    LineChart chart = SDL3.createLineChart({
+        w: 900, h: 130, title: "总速率 (KB/s)", font_size: 12,
+        show_grid: true, show_points: true
+    })
+    gChart = chart
+    root.add(chart, {grow: 0, shrink: 0, basis: 130, align: 3})
+
+    // ---- 任务明细表 ----
+    gTable = SDL3.createTable({
+        headers: ["名称", "类型", "协议", "地址", "状态", "连接", "接收", "发送", "速率"],
+        col_widths: [144.0, 84.0, 48.0, 252.0, 72.0, 54.0, 84.0, 84.0, 92.0],
+        aligns: [0, 0, 1, 0, 1, 1, 2, 2, 2],
+        header_aligns: [0, 0, 1, 0, 1, 1, 2, 2, 2],
+        zebra: true, item_h: 28, header_h: 30, font_size: 12,
+        sortable: true, col_reorder: false, resizable: false,
+        empty_text: "暂无任务"
+    })
+    root.add(gTable, {grow: 1, shrink: 1})
+
+    // ---- 底部状态 ----
+    gFoot = SDL3.createLabel({text: "", font_size: 12})
+    root.add(gFoot, {grow: 0, shrink: 0, align: 3})
+
+    gPageActive = true
+    refresh_all()
+    return root
+}

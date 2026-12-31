@@ -1,0 +1,172 @@
+// MyDeskTool —— 多模块桌面工具主框架
+// 模块：端口映射 / 连接管理（含消息收发）/ 连接监控 / 日志中心 / 系统设置
+import "SDL3" as SDL3
+import dirs
+import threads
+import "./portmap.leno" as pm
+import "./connmgr.leno" as cm
+import "./monitor.leno" as mon
+import "./logsview.leno" as logv
+import "./settings.leno" as setv
+import "./forward.leno" as fwd
+use SDL3.(Event, Renderer, Label, Button, VBox, HBox, TitleBar, Window)
+
+Array[Button] gNavBtns = []
+Array[string] gNavIds = []
+VBox? gContentSlot = null
+Label? gGlobalStatus = null
+Window? gWin = null
+bool gDark = false
+string gCurrentModule = "connmgr"
+// 上一拍是否有弹窗（新增 / 编辑 / 删除确认）：模态层可能先于主循环回调处理 ESC 并关掉弹窗，
+// 仅看「当前是否打开」会把这次 ESC 误判为退出应用 ⇒ 用上一拍状态兜底吞掉同一次按键
+bool gDlgWasOpen = false
+
+func select_nav(string id) {
+    gCurrentModule = id
+    for 0 : gNavBtns.len() - 1 to i {
+        bool on = gNavIds[i] == id
+        gNavBtns[i].set_selected(on)
+        gNavBtns[i].set_bg_color(if on then #E5EEFFFF else #F4F5F9FF)
+        gNavBtns[i].set_text_color(if on then #1D4ED8FF else #475569FF)
+    }
+    if gContentSlot is VBox => slot {
+        // 离开页面前先清掉各模块指向已销毁控件的引用（否则定时器会踩空指针）
+        pm.on_leave()
+        cm.on_leave()
+        mon.on_leave()
+        logv.on_leave()
+        setv.on_leave()
+        slot.reset()
+        if id == "portmap" {
+            if gWin is Window => w { slot.add(pm.build_portmap(w), {grow: 1, shrink: 1}) }
+            if gGlobalStatus != null { gGlobalStatus.set_text("端口映射 · 选中规则后点「启动」即真实监听并转发 TCP") }
+        } eif id == "connmgr" {
+            if gWin is Window => w { slot.add(cm.build_connmgr(w), {grow: 1, shrink: 1}) }
+            if gGlobalStatus != null { gGlobalStatus.set_text("连接管理 · 客户端 / 服务端连接，支持 TCP 与 UDP 双向收发消息") }
+        } eif id == "monitor" {
+            if gWin is Window => w { slot.add(mon.build_monitor(w), {grow: 1, shrink: 1}) }
+            if gGlobalStatus != null { gGlobalStatus.set_text("连接监控 · 端口映射与连接的实时连接数、流量与速率") }
+        } eif id == "logs" {
+            if gWin is Window => w { slot.add(logv.build_logs(w), {grow: 1, shrink: 1}) }
+            if gGlobalStatus != null { gGlobalStatus.set_text("日志中心 · 聚合运行日志、错误告警，可筛选 / 导出 / 清空") }
+        } eif id == "settings" {
+            if gWin is Window => w { slot.add(setv.build_settings(w), {grow: 1, shrink: 1}) }
+            if gGlobalStatus != null { gGlobalStatus.set_text("系统设置 · 消息、连接与数据存储偏好") }
+        } else {
+            if gGlobalStatus != null { gGlobalStatus.set_text("未知模块") }
+        }
+    }
+    SDL3.markFrameRedraw()
+}
+
+func make_nav_btn(string id, string text): Button {
+    var b = SDL3.createButton({w: 164, h: 38, text: text, font_size: 14, align: "left",
+                               radius: 8, bg_color: #F4F5F9FF, text_color: #475569FF})
+    b.set_select_bar(3, #2563EBFF)
+    b.on_click(func() { select_nav(id) })
+    return b
+}
+
+main() {
+    if dirs.res_dir() != dirs.script_dir() { _console(false) }
+    SDL3.setAppId("MyDeskTool")
+    SDL3.setAppName("MyDeskTool")
+    SDL3.setTheme(SDL3.lightTheme())
+    SDL3.ttfInit()
+
+    var win = SDL3.createWindow({title: "NetBridge · 网络工具箱", w: 1180, h: 720, flags: 0x20})
+    if not win.ok { print("窗口创建失败"); return }
+    win.setMinSize(940, 560)
+    gWin = win
+
+    var tb = SDL3.createTitleBar({
+        title: "NetBridge · 网络工具箱", h: 40, font_size: 14, icon_size: 18,
+        bg_color: #E8E8EEFF, text_color: #1E1E28FF, icon_color: #3C414BFF,
+        sep_color: #D5D8DFFF,
+        actions: [
+            {id: "theme", icon: "sun", tip: "切换深浅色主题"},
+            {id: "info",  icon: "info", tip: "关于本工具"}
+        ]
+    })
+    tb.on_action(func(string id) {
+        if id == "theme" {
+            gDark = not gDark
+            SDL3.setTheme(if gDark then SDL3.darkTheme() else SDL3.lightTheme())
+            SDL3.markFrameRedraw()
+        } eif id == "info" {
+            SDL3.toast("NetBridge · 端口映射 / 连接管理 / 连接监控 / 日志中心 / 系统设置")
+        }
+    })
+    win.add(tb)
+    float titleH = tb.get_h()
+
+    var body = SDL3.createHBox({spacing: 0})
+
+    // ---- 左侧模块导航 ----
+    var side = SDL3.createVBox({w: 188, pad_x: 12, pad_y: 14, spacing: 6, bg_color: #F4F5F9FF})
+    side.add(SDL3.createLabel({text: "N  NetBridge", font_size: 16}), {grow: 0, shrink: 0, align: 1})
+    side.add(SDL3.createLabel({text: "网络工具集", font_size: 11}), {grow: 0, shrink: 0, align: 1})
+    side.add(SDL3.createSeparator({h: 1}), {grow: 0, shrink: 0})
+    var nav1 = make_nav_btn("portmap", "  端口映射")
+    var nav2 = make_nav_btn("connmgr", "  连接管理")
+    var nav3 = make_nav_btn("monitor", "  连接监控")
+    var nav4 = make_nav_btn("logs", "  日志中心")
+    var nav5 = make_nav_btn("settings", "  系统设置")
+    gNavBtns = [nav1, nav2, nav3, nav4, nav5]
+    gNavIds = ["portmap", "connmgr", "monitor", "logs", "settings"]
+    side.add(nav1, {grow: 0, shrink: 0})
+    side.add(nav2, {grow: 0, shrink: 0})
+    side.add(nav3, {grow: 0, shrink: 0})
+    side.add(nav4, {grow: 0, shrink: 0})
+    side.add(nav5, {grow: 0, shrink: 0})
+    side.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0})
+    side.add(SDL3.createLabel({text: "v0.2.0 · LenoSDL3", font_size: 11}), {grow: 0, shrink: 0, align: 1})
+    body.add(side, {grow: 0, shrink: 0})
+
+    // ---- 右侧内容区 ----
+    var right = SDL3.createVBox({spacing: 0})
+    gContentSlot = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 0})
+    right.add(gContentSlot, {grow: 1, shrink: 1})
+    gGlobalStatus = SDL3.createLabel({text: "", font_size: 12})
+    var statusBar = SDL3.createHBox({h: 28, pad_x: 16, pad_y: 4, bg_color: #F4F5F9FF})
+    statusBar.add(gGlobalStatus, {grow: 1, shrink: 0, align: 1})
+    right.add(statusBar, {grow: 0, shrink: 0})
+    body.add(right, {grow: 1, shrink: 1})
+
+    win.setRootAt(body, 0, titleH)
+    // 全局 120ms 定时器：排空两个引擎的事件 + 刷新实时连接数/流量/监控/日志
+    win.addTimer(120, func() {
+        pm.tick_portmap()
+        cm.tick_connmgr()
+        mon.tick_monitor()
+        logv.tick_logs()
+        setv.tick_settings()
+        gDlgWasOpen = cm.is_conn_dialog_open() or pm.is_dialog_open() or logv.is_dialog_open() or setv.is_dialog_open()
+    })
+    select_nav("connmgr")
+
+    win.run(
+        func(Event ev): bool {
+            if ev.isQuit() or ev.isWindowClose() { return false }
+            bool esc = ev.isKeyDown() and ev.scancode() == SDL3.Scancode.ESCAPE
+            // 弹窗打开时 ESC 只关弹窗（模态层自己消费），不要退出程序
+            if esc {
+                bool nowOpen = cm.is_conn_dialog_open() or pm.is_dialog_open() or logv.is_dialog_open() or setv.is_dialog_open()
+                if nowOpen or gDlgWasOpen {
+                    gDlgWasOpen = nowOpen
+                    return true
+                }
+                return false
+            }
+            if tb.is_close_requested() { tb.clear_close_request(); return false }
+            return true
+        },
+        func(Renderer r) { }
+    )
+    // 退出前停掉所有后台转发 / 连接任务，留一点时间让线程收尾关闭 socket
+    fwd.stop_all()
+    cm.stop_all()
+    threads.sleep(120)
+    SDL3.ttfQuit()
+}

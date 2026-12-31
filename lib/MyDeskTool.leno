@@ -1,0 +1,5 @@
+// MyDeskTool - 示例模块
+
+export func hello() {
+    print("Hello from MyDeskTool!")
+}

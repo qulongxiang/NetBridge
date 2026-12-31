@@ -1,0 +1,4 @@
+# 打包配置：单文件 exe，与 SDL3.setAppId("MyDeskTool") 保持一致
+[pack]
+onefile = true
+app_id  = "MyDeskTool"

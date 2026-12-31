@@ -1,0 +1,388 @@
+// settings.leno —— 系统设置模块（偏好读写 + 设置页 UI）
+// ---------------------------------------------------------------------------
+// 配置持久化在 %APPDATA%\NetBridge\settings.json（见 store.leno），行格式 [key, value]：
+//   auto_scroll  消息记录自动滚动          默认 true
+//   auto_clear   发送后自动清空输入框      默认 false
+//   msg_max      消息记录保留条数          默认 300（只允许 100 / 200 / 300 / 500 / 1000）
+//   confirm_del  删除前弹出确认            默认 true
+// 其他模块通过 get_int / get_bool 读取；本页只负责展示与修改（改动即落盘）。
+// 文件不存在时一律按默认值返回，不强制写盘；首次修改才创建 / 写入。
+import "SDL3" as SDL3
+import "./store.leno" as store
+import "./loghub.leno" as logh
+use SDL3.(Widget, Window, Label, Button, Toggle, ComboBox, HBox, VBox, Badge, ScrollView, OverlayDialog)
+
+const string STORE_NAME = "settings.json"
+const int MSG_MAX_DEFAULT = 300
+
+// 消息记录保留条数可选项（与 msg_max 的允许值一一对应）
+Array[string] gMaxItems = ["100", "200", "300", "500", "1000"]
+
+// ==================== 配置缓存（懒加载） ====================
+
+Array[Array[string]] gRows = []
+bool gLoaded = false
+
+func ensure_loaded() {
+    if gLoaded { return }
+    gLoaded = true
+    gRows = []
+    var loaded = store.load_rows(STORE_NAME)
+    if loaded is Array[Array[string]] => rows {
+        for rows to row {
+            if row.len() >= 2 { gRows.add(row) }
+        }
+    }
+}
+
+func find_key(string key): int {
+    for 0 : gRows.len() - 1 to i {
+        if gRows[i][0] == key { return i }
+    }
+    return -1
+}
+
+// msg_max 只接受 100 / 200 / 300 / 500 / 1000，其余值一律归一到默认 300
+func is_msg_max_allowed(int v): bool {
+    for gMaxItems to it {
+        if _int_or(it, -1) == v { return true }
+    }
+    return false
+}
+
+func snap_msg_max(int v): int {
+    if is_msg_max_allowed(v) { return v }
+    return MSG_MAX_DEFAULT
+}
+
+export func get_int(string key, int def): int {
+    ensure_loaded()
+    int i = find_key(key)
+    if i < 0 { return def }
+    string raw = gRows[i][1].trim()
+    if raw == "" { return def }
+    // msg_max 是受限枚举：只产出允许值，非法 / 损坏的原始值统一归到 300（不信任调用方 def）
+    if key == "msg_max" { return snap_msg_max(_int_or(raw, -1)) }
+    return _int_or(raw, def)
+}
+
+export func get_bool(string key, bool def): bool {
+    ensure_loaded()
+    int i = find_key(key)
+    if i < 0 { return def }
+    string raw = gRows[i][1].trim().to_lower()
+    if raw == "1" or raw == "true" { return true }
+    if raw == "0" or raw == "false" { return false }
+    return def
+}
+
+func put_value(string key, string val) {
+    ensure_loaded()
+    int i = find_key(key)
+    if i >= 0 {
+        gRows[i][1] = val
+    } else {
+        Array[string] pair = [key, val]
+        gRows.add(pair)
+    }
+    if not store.save_rows(STORE_NAME, gRows) {
+        print("[settings] 保存失败：" + STORE_NAME + "\n")
+    }
+}
+
+export func set_int(string key, int v) {
+    ensure_loaded()
+    int val = v
+    if key == "msg_max" { val = snap_msg_max(v) }
+    put_value(key, _str(val))
+}
+
+export func set_bool(string key, bool v) {
+    ensure_loaded()
+    put_value(key, if v then "1" else "0")
+}
+
+// 测试辅助：清空内存缓存，下次读取重新从磁盘加载
+export func reset_cache() {
+    gRows = []
+    gLoaded = false
+}
+
+// ==================== 页面状态 ====================
+
+Window? gParent = null
+bool gPageActive = false
+Label? gLogStat = null
+int gLogStatCount = -1
+Toggle? gTgScroll = null
+Toggle? gTgClear = null
+Toggle? gTgConfirm = null
+ComboBox? gComboMax = null
+
+// 清空日志确认弹窗
+OverlayDialog? gConfirm = null
+bool gConfirmOpen = false
+int gConfirmCount = 0
+
+func msg_max_index(int v): int {
+    for 0 : gMaxItems.len() - 1 to i {
+        if _int_or(gMaxItems[i], -1) == v { return i }
+    }
+    return 2      // 不在列表里 → 默认 300
+}
+
+// 数据存储卡片底部：实时显示当前日志条数（tick / 清空后刷新）
+func refresh_log_stat() {
+    int n = logh.count()
+    gLogStatCount = n
+    if gLogStat is Label => l {
+        l.set_text("当前日志 " + _str(n) + " 条 · 日志文件 logs.json")
+    }
+}
+
+// ==================== 卡片 / 行构造 ====================
+
+func make_card(string title, float card_h): VBox {
+    var card = SDL3.createVBox({
+        pad_x: 18, pad_y: 14, spacing: 10, h: card_h,
+        bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF
+    })
+    card.add(SDL3.createLabel({text: title, font_size: 14, text_color: #0F172AFF}), {grow: 0, shrink: 0, align: 3})
+    return card
+}
+
+// 一行设置：左侧「标题 + 副说明」，右侧控件（固定 h 的 HBox 必须 pad_y:0，否则内容区被压扁点击不到）
+func make_setting_row(string title, string desc, Widget ctl): HBox {
+    var row = SDL3.createHBox({spacing: 10, h: 52, pad_y: 0})
+    var left = SDL3.createVBox({spacing: 2, pad_y: 0, h: 42})
+    left.add(SDL3.createLabel({text: title, font_size: 13, text_color: #1E293BFF}), {grow: 0, shrink: 0})
+    left.add(SDL3.createLabel({text: desc, font_size: 11, text_color: #64748BFF}), {grow: 0, shrink: 0})
+    row.add(left, {grow: 1, shrink: 0, align: 1})
+    row.add(ctl, {grow: 0, shrink: 0, align: 1})
+    return row
+}
+
+// ==================== 清空日志确认弹窗 ====================
+
+func ensure_confirm_dlg(Window parent): OverlayDialog {
+    if gConfirm is OverlayDialog => d { return d }
+    OverlayDialog d = SDL3.createOverlayDialog({
+        w: 420, h: 240, title: "清空日志", title_size: 14,
+        scrim: 60, bg_color: #FFFFFFFF, border_color: #E2E8F0FF,
+        text_color: #1E293BFF, dismiss_on_scrim: true, modal: true
+    })
+    d.on_close(func() {
+        gConfirmOpen = false
+        SDL3.markFrameRedraw()
+    })
+    parent.addOverlayDialog(d)
+    gConfirm = d
+    return d
+}
+
+func build_confirm_body(): VBox {
+    var body = SDL3.createVBox({x: 0, y: 0, w: 416, h: 200, pad_x: 20, pad_y: 14, spacing: 8})
+    body.add(SDL3.createLabel({text: "确定清空全部日志吗？共 " + _str(gConfirmCount) + " 条", font_size: 13}), {grow: 0, shrink: 0})
+    body.add(SDL3.createLabel({text: "清空后 logs.json 将写入空记录，历史日志不可恢复。", font_size: 12}), {grow: 0, shrink: 0})
+    body.add(SDL3.createVBox({h: 1}), {grow: 1, shrink: 1, basis: 1})
+    // 底部按钮行：显式 h:32 + pad_y:0 ⇒ 内容区正好 32，按钮才点得到
+    var foot = SDL3.createHBox({spacing: 8, h: 32, pad_y: 0})
+    var cancel = SDL3.createButton({w: 84, h: 32, text: "取消", font_size: 13})
+    cancel.on_click(func() { close_confirm_dlg() })
+    var ok = SDL3.createButton({w: 96, h: 32, text: "确认清空", font_size: 13, type: "danger"})
+    ok.on_click(func() { confirm_clear_logs() })
+    foot.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0, align: 1})
+    foot.add(cancel, {grow: 0, shrink: 0, align: 3})
+    foot.add(ok, {grow: 0, shrink: 0, align: 3})
+    body.add(foot, {grow: 0, shrink: 0, basis: 32, align: 3})
+    return body
+}
+
+func show_confirm_dlg(Window parent) {
+    gConfirmCount = logh.count()
+    gConfirmOpen = true
+    OverlayDialog ov = ensure_confirm_dlg(parent)
+    ov.set_title("清空日志")
+    ov.set_card(420, 240)
+    ov.set_body(build_confirm_body())
+    ov.show()
+    SDL3.markFrameRedraw()
+}
+
+func close_confirm_dlg() {
+    if gConfirm is OverlayDialog => d { d.hide() }
+    gConfirmOpen = false
+    SDL3.markFrameRedraw()
+}
+
+// 真正执行清空（仅由确认框的「确认清空」调用）
+func confirm_clear_logs() {
+    close_confirm_dlg()
+    logh.clear_all()
+    refresh_log_stat()
+    SDL3.toast("日志已清空")
+}
+
+func ask_clear_logs() {
+    if gParent is Window => w {
+        show_confirm_dlg(w)
+    } else {
+        SDL3.toast("界面尚未就绪，请稍后再试")
+    }
+}
+
+export func is_dialog_open(): bool { return gConfirmOpen }
+
+// ==================== 页面构建 ====================
+
+export func build_settings(Window parent): Widget {
+    gParent = parent
+    var root = SDL3.createVBox({pad_x: 18, pad_y: 14, spacing: 12})
+
+    // ---- 页头 ----
+    var header = SDL3.createHBox({spacing: 10, h: 56, pad_y: 0})
+    var hMain = SDL3.createVBox({spacing: 3, pad_y: 0, h: 48})
+    hMain.add(SDL3.createLabel({text: "系统设置", font_size: 18}), {grow: 0, shrink: 0})
+    hMain.add(SDL3.createLabel({text: "消息、连接与数据存储偏好", font_size: 12}), {grow: 0, shrink: 0})
+    header.add(hMain, {grow: 1, shrink: 0, align: 1})
+    var verBadge = SDL3.createBadge({text: "v0.2.0", bg_color: #EFF6FFFF, border_color: #BFDBFEFF, text_color: #2563EBFF})
+    header.add(verBadge, {grow: 0, shrink: 0, align: 1})
+    root.add(header, {grow: 0, shrink: 0, basis: 56, align: 3})
+
+    // ---- 内容区：整页放进 ScrollView，窗口变矮时卡片可滚、不会顶出内容区 ----
+    var content = SDL3.createVBox({pad_x: 2, pad_y: 0, spacing: 12})
+    var sv = SDL3.createScrollView({
+        w: 900, h: 520, fit_w: true, bg_color: #F8FAFCFF, border: false, radius: 0,
+        bar_w: 8.0, bar_color: #CBD5E1FF, step: 48
+    })
+    sv.set_content(content)
+
+    // ==================== 卡片一：消息与连接 ====================
+    var card1 = make_card("消息与连接", 308.0)
+
+    var tgScroll = SDL3.createToggle({
+        w: 44, h: 24, text: "", on: get_bool("auto_scroll", true),
+        on_color: #2563EBFF, off_color: #CBD5E1FF
+    })
+    tgScroll.on_change(func(bool on) {
+        set_bool("auto_scroll", on)
+        SDL3.toast("已保存")
+    })
+    gTgScroll = tgScroll
+    card1.add(make_setting_row("自动滚动消息记录", "收到新消息时自动滚动到最新一条", tgScroll), {grow: 0, shrink: 0, align: 3})
+
+    var tgClear = SDL3.createToggle({
+        w: 44, h: 24, text: "", on: get_bool("auto_clear", false),
+        on_color: #2563EBFF, off_color: #CBD5E1FF
+    })
+    tgClear.on_change(func(bool on) {
+        set_bool("auto_clear", on)
+        SDL3.toast("已保存")
+    })
+    gTgClear = tgClear
+    card1.add(make_setting_row("发送后自动清空输入框", "消息发送成功后清空当前输入内容", tgClear), {grow: 0, shrink: 0, align: 3})
+
+    var cbMax = SDL3.createComboBox({
+        w: 110, h: 32, font_size: 13, items: gMaxItems,
+        selected: msg_max_index(get_int("msg_max", MSG_MAX_DEFAULT))
+    })
+    cbMax.on_change(func(int idx) {
+        if idx < 0 or idx >= gMaxItems.len() { return }
+        set_int("msg_max", _int_or(gMaxItems[idx], MSG_MAX_DEFAULT))
+        SDL3.toast("已保存")
+    })
+    gComboMax = cbMax
+    card1.add(make_setting_row("消息记录保留条数", "消息记录超过上限后自动丢弃最旧的", cbMax), {grow: 0, shrink: 0, align: 3})
+
+    var tgConfirm = SDL3.createToggle({
+        w: 44, h: 24, text: "", on: get_bool("confirm_del", true),
+        on_color: #2563EBFF, off_color: #CBD5E1FF
+    })
+    tgConfirm.on_change(func(bool on) {
+        set_bool("confirm_del", on)
+        SDL3.toast("已保存")
+    })
+    gTgConfirm = tgConfirm
+    card1.add(make_setting_row("删除前弹出确认", "删除映射规则 / 连接等操作前先二次确认", tgConfirm), {grow: 0, shrink: 0, align: 3})
+    content.add(card1, {grow: 0, shrink: 0, align: 3})
+
+    // ==================== 卡片二：数据存储 ====================
+    var card2 = make_card("数据存储", 214.0)
+
+    string dirPath = store.data_dir()
+    var dirRow = SDL3.createHBox({spacing: 10, h: 52, pad_y: 0})
+    var dirLeft = SDL3.createVBox({spacing: 2, pad_y: 0, h: 42})
+    dirLeft.add(SDL3.createLabel({text: "数据目录", font_size: 13, text_color: #1E293BFF}), {grow: 0, shrink: 0})
+    dirLeft.add(SDL3.createLabel({text: dirPath, font_size: 12, text_color: #64748BFF}), {grow: 0, shrink: 0})
+    dirRow.add(dirLeft, {grow: 1, shrink: 0, align: 1})
+    var copyBtn = SDL3.createButton({w: 96, h: 32, text: "复制路径", font_size: 13})
+    copyBtn.on_click(func() {
+        if SDL3.setClipboardText(dirPath) {
+            SDL3.toast("已复制数据目录路径")
+        } else {
+            SDL3.toast("复制失败：无法访问剪贴板")
+        }
+    })
+    dirRow.add(copyBtn, {grow: 0, shrink: 0, align: 1})
+    card2.add(dirRow, {grow: 0, shrink: 0, align: 3})
+
+    var clrRow = SDL3.createHBox({spacing: 10, h: 52, pad_y: 0})
+    var clrLeft = SDL3.createVBox({spacing: 2, pad_y: 0, h: 42})
+    clrLeft.add(SDL3.createLabel({text: "清空全部日志", font_size: 13, text_color: #1E293BFF}), {grow: 0, shrink: 0})
+    clrLeft.add(SDL3.createLabel({text: "删除 logs.json 中的全部运行日志，此操作不可恢复", font_size: 11, text_color: #64748BFF}), {grow: 0, shrink: 0})
+    clrRow.add(clrLeft, {grow: 1, shrink: 0, align: 1})
+    var clrBtn = SDL3.createButton({w: 96, h: 32, text: "清空日志", font_size: 13, type: "danger"})
+    clrBtn.on_click(func() { ask_clear_logs() })
+    clrRow.add(clrBtn, {grow: 0, shrink: 0, align: 1})
+    card2.add(clrRow, {grow: 0, shrink: 0, align: 3})
+
+    var statLbl = SDL3.createLabel({text: "", font_size: 11, text_color: #64748BFF})
+    gLogStat = statLbl
+    refresh_log_stat()
+    card2.add(statLbl, {grow: 0, shrink: 0, align: 3})
+    content.add(card2, {grow: 0, shrink: 0, align: 3})
+
+    // ==================== 卡片三：关于 ====================
+    var card3 = make_card("关于", 176.0)
+    card3.add(SDL3.createLabel({text: "NetBridge · 网络工具箱", font_size: 14, text_color: #0F172AFF}), {grow: 0, shrink: 0, align: 3})
+    card3.add(SDL3.createLabel({text: "v0.2.0 · LenoSDL3", font_size: 11, text_color: #64748BFF}), {grow: 0, shrink: 0, align: 3})
+    card3.add(SDL3.createLabel({
+        text: "功能：端口映射 / 连接管理（含消息收发）/ 连接监控 / 日志中心 / 系统设置",
+        font_size: 12, text_color: #334155FF
+    }), {grow: 0, shrink: 0, align: 3})
+    card3.add(SDL3.createLabel({
+        text: "数据文件：portmap.json / connmgr.json / logs.json / settings.json",
+        font_size: 12, text_color: #334155FF
+    }), {grow: 0, shrink: 0, align: 3})
+    content.add(card3, {grow: 0, shrink: 0, align: 3})
+
+    root.add(sv, {grow: 1, shrink: 1})
+    gPageActive = true
+    return root
+}
+
+// ==================== 定时刷新 / 离页清理 ====================
+
+// 主框架每 120ms 调一次；不活跃直接返回
+export func tick_settings() {
+    if not gPageActive { return }
+    int n = logh.count()
+    if n == gLogStatCount { return }
+    refresh_log_stat()
+}
+
+// 离开本页时清掉指向已销毁控件的引用（页面重建时 build_settings 会重新赋值）
+export func on_leave() {
+    gPageActive = false
+    gLogStat = null
+    gLogStatCount = -1
+    gTgScroll = null
+    gTgClear = null
+    gTgConfirm = null
+    gComboMax = null
+    // 弹窗挂在 Window 上，不随页面销毁；离开页面时收起
+    if gConfirmOpen {
+        if gConfirm is OverlayDialog => d { d.hide() }
+        gConfirmOpen = false
+    }
+}

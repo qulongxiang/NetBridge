@@ -1,0 +1,970 @@
+// portmap.leno —— 端口映射模块（主工具的一个功能子模块）
+// 参考原「端口映射器」界面重构：保留核心字段与操作，改为卡片统计 + 规则表 + 快捷操作条
+// 规则持久化在 %APPDATA%\NetBridge\portmap.json（见 store.leno），运行态 / 流量不落盘。
+import "SDL3" as SDL3
+import maths
+import "./forward.leno" as fwd
+import "./store.leno" as store
+import "./loghub.leno" as logh
+use SDL3.(Widget, Window, Table, Label, Button, Edit, ComboBox, HBox, VBox, Badge, OverlayDialog)
+
+// 供「连接监控」页读取的规则快照：每行 [名称, 类型, 协议, 地址, 状态, 连接数, 接收字节, 发送字节]
+export func snapshot_rows(): Array[Array[string]] {
+    Array[Array[string]] rows = []
+    for gRules to r {
+        Array[string] row = [
+            r.name,
+            "端口映射",
+            "TCP",
+            r.in_ip + ":" + _str(r.in_port) + " → " + r.out_ip + ":" + _str(r.out_port),
+            if r.running then "运行中" else "已停止",
+            _str(r.conns),
+            _str(fwd.in_bytes_of(r.id)),
+            _str(fwd.out_bytes_of(r.id))
+        ]
+        rows.add(row)
+    }
+    return rows
+}
+
+struct Rule {
+    int    id        = 0
+    string name      = ""
+    string in_ip     = "Any IP"
+    int    in_port   = 0
+    string out_ip    = ""
+    int    out_port  = 0
+    bool   running   = false
+    int    conns     = 0
+    string in_bytes  = "0 B"
+    string out_bytes = "0 B"
+    string note      = ""
+}
+
+const string STORE_NAME = "portmap.json"
+
+Array[Rule] gRules = []
+int gNextId = 1
+int gDirty = 1
+bool gPageActive = false
+bool gLoaded = false
+Array[int] gVisibleIds = []
+Table? gTable = null
+Edit? gSearch = null
+ComboBox? gFilter = null
+Label? gStatRules = null
+Label? gStatRunning = null
+Label? gStatConns = null
+Label? gStatTraffic = null
+Label? gFoot = null
+Badge? gBadge = null
+Window? gParent = null
+
+// ---- 待重启队列：编辑运行中的规则时先停，等 down 事件后按新参数重启 ----
+Array[int] gRestartIds = []    // 已 stop_fwd，等 down
+Array[int] gRestartUpIds = []  // 已重新 start_fwd，等 up 确认
+
+// ---- 新增 / 编辑弹窗状态 ----
+OverlayDialog? gDlg = null
+bool gDlgOpen = false
+int gEditingId = -1            // -1 = 新增；否则为被编辑规则的 id
+string gDraftName = ""
+string gDraftInIp = ""
+string gDraftInPort = ""
+string gDraftOutIp = ""
+string gDraftOutPort = ""
+string gDraftNote = ""
+Edit? gDlgNameEdit = null
+Edit? gDlgInIpEdit = null
+Edit? gDlgInPortEdit = null
+Edit? gDlgOutIpEdit = null
+Edit? gDlgOutPortEdit = null
+Edit? gDlgNoteEdit = null
+
+// ---- 删除确认弹窗状态 ----
+OverlayDialog? gConfirm = null
+bool gConfirmOpen = false
+int gPendingDelId = -1
+string gConfirmName = ""
+string gConfirmFlow = ""
+string gConfirmWarn = ""
+
+func new_rule_id(): int {
+    int id = gNextId
+    gNextId += 1
+    return id
+}
+
+func rule_index_by_id(int id): int {
+    for 0 : gRules.len() - 1 to i {
+        if gRules[i].id == id { return i }
+    }
+    return -1
+}
+
+func fmt_bytes(int n): string {
+    if n < 1024 { return _str(n) + " B" }
+    if n < 1048576 { return _str(maths.round(n / 1024.0 * 10.0) / 10.0) + " KB" }
+    if n < 1073741824 { return _str(maths.round(n / 1048576.0 * 10.0) / 10.0) + " MB" }
+    return _str(maths.round(n / 1073741824.0 * 100.0) / 100.0) + " GB"
+}
+
+// ==================== 持久化 ====================
+
+// 落盘：每行 [id, name, in_ip, in_port, out_ip, out_port, note]
+func save_rules() {
+    Array[Array[string]] rows = []
+    for gRules to r {
+        Array[string] row = [
+            _str(r.id), r.name, r.in_ip, _str(r.in_port),
+            r.out_ip, _str(r.out_port), r.note
+        ]
+        rows.add(row)
+    }
+    if not store.save_rows(STORE_NAME, rows) {
+        print("[portmap] 保存失败：" + STORE_NAME + "\n")
+    }
+}
+
+// 内置默认规则（仅首次无文件 / 文件损坏时落盘一次）
+func seed_rules() {
+    Rule a = new Rule()
+    a.id = new_rule_id()
+    a.name = "16666"; a.in_port = 16666; a.out_ip = "10.10.1.110"; a.out_port = 16666
+    a.note = "远程桌面中转"
+    gRules.add(a)
+
+    Rule b = new Rule()
+    b.id = new_rule_id()
+    b.name = "国家局-日常"; b.in_port = 9002; b.out_ip = "10.10.0.102"; b.out_port = 8080
+    b.note = "业务系统"
+    gRules.add(b)
+
+    Rule c = new Rule()
+    c.id = new_rule_id()
+    c.name = "国家局-推荐"; c.in_port = 9003; c.out_ip = "10.10.0.102"; c.out_port = 3389
+    c.note = "备用远程"
+    gRules.add(c)
+
+    Rule d = new Rule()
+    d.id = new_rule_id()
+    d.name = "未来国际代理"; d.in_port = 19001; d.out_ip = "172.16.2.91"; d.out_port = 26700
+    d.note = "代理转发"
+    gRules.add(d)
+
+    Rule e = new Rule()
+    e.id = new_rule_id()
+    e.name = "19002"; e.in_port = 19002; e.out_ip = "localhost"; e.out_port = 22
+    e.note = "SSH 内网"
+    gRules.add(e)
+}
+
+// 首次进入模块时加载：有文件 → 用文件；无文件 / 损坏 → 回退种子并落盘
+func init_rules() {
+    if gLoaded { return }
+    gLoaded = true
+    var loaded = store.load_rows(STORE_NAME)
+    if loaded is Array[Array[string]] => rows {
+        int maxId = 0
+        for rows to row {
+            if row.len() < 7 { continue }
+            Rule r = new Rule()
+            r.id = _int_or(row[0], 0)
+            r.name = row[1]
+            string ip = row[2].trim()
+            r.in_ip = if ip == "" then "Any IP" else ip
+            r.in_port = _int_or(row[3], 0)
+            r.out_ip = row[4]
+            r.out_port = _int_or(row[5], 0)
+            r.note = row[6]
+            r.running = false
+            r.conns = 0
+            r.in_bytes = "0 B"
+            r.out_bytes = "0 B"
+            gRules.add(r)
+            if r.id > maxId { maxId = r.id }
+        }
+        gNextId = maxId + 1
+        if gNextId < 1 { gNextId = 1 }
+        return
+    }
+    // 文件不存在 / 损坏 → 种子数据落盘
+    seed_rules()
+    save_rules()
+}
+
+func parse_size(string s): float {
+    float v = _float(s.split(" ")[0])
+    if s.has("GB") { return v * 1024.0 }
+    if s.has("MB") { return v }
+    if s.has("KB") { return v / 1024.0 }
+    return 0.0
+}
+
+func refresh_stats() {
+    int running = 0
+    int conns = 0
+    float total = 0.0
+    for gRules to r {
+        if r.running { running += 1 }
+        conns += r.conns
+        total += parse_size(r.in_bytes) + parse_size(r.out_bytes)
+    }
+    if gStatRules != null { gStatRules.set_text(_str(gRules.len())) }
+    if gStatRunning != null { gStatRunning.set_text(_str(running) + " / " + _str(gRules.len())) }
+    if gStatConns != null { gStatConns.set_text(_str(conns)) }
+    if gStatTraffic != null { gStatTraffic.set_text(_str(maths.round(total * 100.0) / 100.0) + " MB") }
+    if gBadge != null {
+        if running > 0 {
+            gBadge.set_text("● 转发中 " + _str(running) + " 条")
+            gBadge.set_bg_color(#DCFCE7FF)
+            gBadge.set_border_color(#86EFACFF)
+            gBadge.set_text_color(#15803DFF)
+        } else {
+            gBadge.set_text("○ 未启动")
+            gBadge.set_bg_color(#F1F5F9FF)
+            gBadge.set_border_color(#CBD5E1FF)
+            gBadge.set_text_color(#64748BFF)
+        }
+    }
+}
+
+func refresh_table() {
+    if gTable is Table => t {
+        // 刷新前先记下当前选中的规则 id（set_rows 会清掉选中态与单元格颜色）
+        int selId = -1
+        int sr = t.get_selected_row()
+        if sr >= 0 and sr < t.row_count() {
+            int src0 = t.source_row(sr)
+            if src0 >= 0 and src0 < gVisibleIds.len() { selId = gVisibleIds[src0] }
+        }
+        string kw = ""
+        if gSearch is Edit => se { kw = se.get_text().trim().to_lower() }
+        int mode = 0
+        if gFilter is ComboBox => cb { mode = cb.get_selected() }
+        Array[Array[string]] rows = []
+        gVisibleIds = []
+        for gRules to r {
+            if mode == 1 and not r.running { continue }
+            if mode == 2 and r.running { continue }
+            if kw != "" and not (r.name.to_lower().has(kw) or r.out_ip.to_lower().has(kw) or _str(r.in_port).has(kw)) { continue }
+            Array[string] row = [
+                r.name,
+                if r.running then "● 运行中" else "○ 已停止",
+                r.in_ip,
+                _str(r.in_port),
+                r.out_ip,
+                _str(r.out_port),
+                _str(r.conns),
+                r.in_bytes,
+                r.out_bytes,
+                r.note
+            ]
+            rows.add(row)
+            gVisibleIds.add(r.id)
+        }
+        t.set_rows(rows)
+        for 0 : rows.len() - 1 to i {
+            if rows[i][1].starts_with("●") {
+                t.set_cell_fg(i, 1, #16A34AFF)
+            } else {
+                t.set_cell_fg(i, 1, #94A3B8FF)
+            }
+        }
+        // 按 id 把选中态恢复回去（排序后的显示序号要经 source_row 反查）
+        if selId >= 0 {
+            int src = -1
+            for 0 : gVisibleIds.len() - 1 to i {
+                if gVisibleIds[i] == selId { src = i }
+            }
+            if src >= 0 {
+                for 0 : t.row_count() - 1 to d {
+                    if t.source_row(d) == src { t.set_selected(d); break }
+                }
+            }
+        }
+    }
+    refresh_stats()
+    if gFoot is Label => f { f.set_text("共 " + _str(gRules.len()) + " 条规则 · 选中行后可启动 / 停止 / 编辑 / 删除") }
+}
+
+func selected_rule_index(): int {
+    if gTable is Table => t {
+        int sr = t.get_selected_row()
+        if sr >= 0 and sr < t.row_count() {
+            int src = t.source_row(sr)
+            if src >= 0 and src < gVisibleIds.len() {
+                return rule_index_by_id(gVisibleIds[src])
+            }
+        }
+    }
+    return -1
+}
+
+// 选中指定 id 的规则（新增后定位到新行；被搜索/筛选隐藏时静默跳过）
+func select_rule_by_id(int id) {
+    if gTable is Table => t {
+        for 0 : gVisibleIds.len() - 1 to i {
+            if gVisibleIds[i] == id {
+                for 0 : t.row_count() - 1 to d {
+                    if t.source_row(d) == i { t.set_selected(d); return }
+                }
+                return
+            }
+        }
+    }
+}
+
+// ==================== 校验辅助 ====================
+
+// 解析端口文本：必须是 1-65535 的纯整数（"80abc" / "080" / "" 一律非法 → -1）
+func parse_port_text(string t): int {
+    string s = t.trim()
+    if s == "" { return -1 }
+    int p = _int_or(s, -1)
+    if p < 1 or p > 65535 { return -1 }
+    if _str(p) != s { return -1 }
+    return p
+}
+
+func has_blank(string s): bool {
+    for s.to_bytes() to b {
+        if b == 32 or b == 9 or b == 10 or b == 13 { return true }
+    }
+    return false
+}
+
+func valid_ipv4(string s): bool {
+    if s.len() < 7 or s.len() > 15 { return false }
+    Array[string] parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for parts to seg {
+        if seg.len() == 0 or seg.len() > 3 { return false }
+        for seg.to_bytes() to b {
+            if b < 48 or b > 57 { return false }
+        }
+        int v = _int_or(seg, -1)
+        if v < 0 or v > 255 { return false }
+    }
+    return true
+}
+
+// 输入 IP 归一化：空 / "Any IP" → "Any IP"（引擎再映射成 0.0.0.0）
+func norm_in_ip(string s): string {
+    string t = s.trim()
+    if t == "" { return "Any IP" }
+    if t.to_lower() == "any ip" { return "Any IP" }
+    return t
+}
+
+// 绑定范围：Any IP 等价于 0.0.0.0
+func bind_scope(string in_ip): string {
+    string t = in_ip.trim()
+    if t == "" or t.to_lower() == "any ip" or t == "0.0.0.0" { return "0.0.0.0" }
+    return t
+}
+
+// 入站端口冲突：端口相同且绑定范围重叠（任一方为 0.0.0.0 即视为重叠）→ 返回冲突规则名
+func conflict_rule(string in_ip, int in_port, int skip_id): string {
+    string a = bind_scope(in_ip)
+    for gRules to r {
+        if r.id == skip_id { continue }
+        if r.in_port != in_port { continue }
+        string b = bind_scope(r.in_ip)
+        if a == b or a == "0.0.0.0" or b == "0.0.0.0" { return r.name }
+    }
+    return ""
+}
+
+// ==================== 待重启队列辅助 ====================
+
+func add_restart(int id) {
+    for gRestartIds to x {
+        if x == id { return }
+    }
+    gRestartIds.add(id)
+}
+
+func remove_restart(int id): bool {
+    for 0 : gRestartIds.len() - 1 to i {
+        if gRestartIds[i] == id {
+            gRestartIds.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+func add_restart_up(int id) {
+    for gRestartUpIds to x {
+        if x == id { return }
+    }
+    gRestartUpIds.add(id)
+}
+
+func remove_restart_up(int id): bool {
+    for 0 : gRestartUpIds.len() - 1 to i {
+        if gRestartUpIds[i] == id {
+            gRestartUpIds.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+func clear_restart_state(int id) {
+    remove_restart(id)
+    remove_restart_up(id)
+}
+
+// ==================== 增 / 删 / 改 / 启停 ====================
+
+func do_add() {
+    if gParent is Window => w {
+        open_new_rule_dialog(w)
+    } else {
+        SDL3.toast("界面尚未就绪，请稍后再试")
+    }
+}
+
+func do_edit() {
+    if gParent is Window => w {
+        open_edit_rule_dialog(w)
+    } else {
+        SDL3.toast("界面尚未就绪，请稍后再试")
+    }
+}
+
+// 删除前先弹确认框（防误删；运行中的规则提示删除将停止转发并释放端口）
+func do_delete() {
+    int i = selected_rule_index()
+    if i < 0 { SDL3.toast("请先选中一条映射规则"); return }
+    Rule r = gRules[i]
+    gPendingDelId = r.id
+    gConfirmName = r.name
+    gConfirmFlow = r.in_ip + ":" + _str(r.in_port) + " → " + r.out_ip + ":" + _str(r.out_port)
+    gConfirmWarn = if (r.running or fwd.has_job(r.id)) then "● 该规则正在运行，删除将立即停止转发并释放端口" else ""
+    if gParent is Window => w {
+        show_confirm_dlg(w)
+    } else {
+        gPendingDelId = -1
+        SDL3.toast("界面尚未就绪，请稍后再试")
+    }
+}
+
+// 真正执行删除（仅由确认框的「确认删除」调用）
+func confirm_delete_rule() {
+    int id = gPendingDelId
+    gPendingDelId = -1
+    close_confirm_dlg()
+    int i = rule_index_by_id(id)
+    if i < 0 { SDL3.toast("该映射规则已不存在"); return }
+    string nm = gRules[i].name
+    if gRules[i].running or fwd.has_job(id) {
+        fwd.stop_fwd(id)
+    }
+    clear_restart_state(id)
+    gRules.remove(i)
+    save_rules()
+    refresh_table()
+    SDL3.toast("已删除规则：" + nm)
+    logh.add("信息", "端口映射", "删除规则：" + nm)
+}
+
+func do_toggle(bool on) {
+    int i = selected_rule_index()
+    if i < 0 { SDL3.toast("请先选中一条映射规则"); return }
+    if on {
+        if gRules[i].running { SDL3.toast("该规则已在运行中"); return }
+        if gRules[i].in_port <= 0 or gRules[i].in_port > 65535 or gRules[i].out_port <= 0 or gRules[i].out_port > 65535 {
+            SDL3.toast("端口无效（需 1-65535），无法启动"); return
+        }
+        if gRules[i].out_ip == "" { SDL3.toast("输出 IP 为空，无法启动"); return }
+        if fwd.has_job(gRules[i].id) {
+            SDL3.toast("该规则正在停止中，请稍后再试"); return
+        }
+        bool ok = fwd.start_fwd(gRules[i].id, gRules[i].in_ip, gRules[i].in_port, gRules[i].out_ip, gRules[i].out_port)
+        if not ok {
+            SDL3.toast("启动失败：入站地址 / 端口无效或端口被占用")
+            logh.add("错误", "端口映射", "启动失败：" + gRules[i].name + "（入站地址 / 端口无效或端口被占用）")
+            return
+        }
+        gRules[i].running = true
+        gRules[i].conns = 0
+        gRules[i].in_bytes = "0 B"
+        gRules[i].out_bytes = "0 B"
+        refresh_table()
+        SDL3.toast("正在启动转发：" + gRules[i].name)
+        logh.add("信息", "端口映射", "启动转发：" + gRules[i].name + " " + bind_scope(gRules[i].in_ip) + ":" + _str(gRules[i].in_port) + " → " + gRules[i].out_ip + ":" + _str(gRules[i].out_port))
+    } else {
+        if not gRules[i].running and not fwd.has_job(gRules[i].id) { SDL3.toast("该规则当前未运行"); return }
+        // 明确停止：取消尚未完成的重启登记，避免 down 事件又把它拉起来
+        clear_restart_state(gRules[i].id)
+        fwd.stop_fwd(gRules[i].id)
+        gRules[i].running = false
+        gRules[i].conns = 0
+        refresh_table()
+        SDL3.toast("已停止：" + gRules[i].name)
+        logh.add("信息", "端口映射", "停止转发：" + gRules[i].name)
+    }
+}
+
+// 主框架每 120ms 调一次（即使当前不在本页也会调：引擎要一直跑、事件要一直排空）
+export func tick_portmap() {
+    int n = 0
+    while n < 32 {
+        var ev = fwd.next_event()
+        if ev == null { break }
+        n += 1
+        string kind = ev[0]
+        int id = _int_or(ev[1], -1)
+        string msg = ev[2]
+        int i = rule_index_by_id(id)
+        if kind == "up" {
+            if i >= 0 { gRules[i].running = true }
+            if remove_restart_up(id) {
+                SDL3.toast("已保存并重启转发")
+            } else {
+                SDL3.toast(msg)
+            }
+        } eif kind == "err" {
+            if i >= 0 {
+                gRules[i].running = false
+                gRules[i].conns = 0
+            }
+            clear_restart_state(id)
+            fwd.finish_job(id)
+            SDL3.toast(msg)
+            logh.add("错误", "端口映射", msg)
+        } eif kind == "down" {
+            if i >= 0 {
+                gRules[i].running = false
+                gRules[i].conns = 0
+            }
+            fwd.finish_job(id)
+            // 编辑热生效：等旧监听线程退出（down）后按新参数重启
+            if remove_restart(id) {
+                int ri = rule_index_by_id(id)
+                if ri >= 0 {
+                    bool ok = fwd.start_fwd(id, gRules[ri].in_ip, gRules[ri].in_port,
+                                            gRules[ri].out_ip, gRules[ri].out_port)
+                    if ok {
+                        add_restart_up(id)
+                    } else {
+                        gRules[ri].running = false
+                        remove_restart_up(id)
+                        SDL3.toast("重启转发失败：入站地址 / 端口无效或端口被占用")
+                    }
+                }
+            }
+        } eif kind == "warn" {
+            SDL3.toast(msg)
+        }
+        gDirty = 1
+    }
+    bool changed = gDirty != 0
+    for 0 : gRules.len() - 1 to i {
+        Rule r = gRules[i]
+        int c = fwd.conns_of(r.id)
+        string ib = fmt_bytes(fwd.in_bytes_of(r.id))
+        string ob = fmt_bytes(fwd.out_bytes_of(r.id))
+        if r.conns != c or r.in_bytes != ib or r.out_bytes != ob {
+            r.conns = c
+            r.in_bytes = ib
+            r.out_bytes = ob
+            changed = true
+        }
+    }
+    if not changed { return }
+    gDirty = 0
+    if gPageActive { refresh_table() }
+}
+
+// ==================== 新增 / 编辑弹窗 ====================
+
+func ensure_rule_dlg(Window parent): OverlayDialog {
+    if gDlg is OverlayDialog => d { return d }
+    OverlayDialog d = SDL3.createOverlayDialog({
+        w: 470, h: 580, title: "新增映射", title_size: 14,
+        scrim: 60, bg_color: #FFFFFFFF, border_color: #E2E8F0FF,
+        text_color: #1E293BFF, dismiss_on_scrim: true, modal: true
+    })
+    d.on_close(func() {
+        gDlgOpen = false
+        SDL3.markFrameRedraw()
+    })
+    parent.addOverlayDialog(d)
+    gDlg = d
+    return d
+}
+
+// 一行表单：标题 + 输入框（+ 可选提示）
+func field_row(VBox body, string label, Edit? e, string hint) {
+    body.add(SDL3.createLabel({text: label, font_size: 13}), {grow: 0, shrink: 0})
+    body.add(e, {grow: 0, shrink: 0, align: 3})
+    if hint != "" {
+        body.add(SDL3.createLabel({text: hint, font_size: 11}), {grow: 0, shrink: 0})
+    }
+}
+
+func build_rule_body(): VBox {
+    var body = SDL3.createVBox({x: 0, y: 0, w: 466, h: 540, pad_x: 20, pad_y: 12, spacing: 6})
+
+    gDlgNameEdit = SDL3.createEdit({w: 426, h: 32, font_size: 13, text: gDraftName, placeholder: "如：远程桌面中转"})
+    field_row(body, "名称", gDlgNameEdit, "")
+
+    gDlgInIpEdit = SDL3.createEdit({w: 426, h: 32, font_size: 13, text: gDraftInIp,
+                                    placeholder: "留空 = 任意 0.0.0.0"})
+    field_row(body, "输入 IP（本机绑定地址）", gDlgInIpEdit, "留空 = 任意 0.0.0.0；也可填具体 IPv4，如 192.168.1.10")
+
+    gDlgInPortEdit = SDL3.createEdit({w: 426, h: 32, font_size: 13, text: gDraftInPort, placeholder: "1 - 65535"})
+    field_row(body, "输入端口", gDlgInPortEdit, "")
+
+    gDlgOutIpEdit = SDL3.createEdit({w: 426, h: 32, font_size: 13, text: gDraftOutIp,
+                                     placeholder: "IPv4 或主机名，如 127.0.0.1 / localhost"})
+    field_row(body, "输出 IP（目标主机）", gDlgOutIpEdit, "")
+
+    gDlgOutPortEdit = SDL3.createEdit({w: 426, h: 32, font_size: 13, text: gDraftOutPort, placeholder: "1 - 65535"})
+    field_row(body, "输出端口", gDlgOutPortEdit, "")
+
+    gDlgNoteEdit = SDL3.createEdit({w: 426, h: 32, font_size: 13, text: gDraftNote, placeholder: "可选"})
+    field_row(body, "备注", gDlgNoteEdit, "")
+
+    body.add(SDL3.createVBox({h: 1}), {grow: 1, shrink: 1, basis: 1})
+
+    // 底部按钮行：显式 h:32 + pad_y:0 ⇒ 内容区正好 32（否则默认 pad_y:8 ⇒ 内容区 16 < 子按钮自然高 32，
+    //   会触发 `[ui] HBox 子项自然高度 32.0 超出内容区 16.0` 并把按钮画到内容区外）
+    var foot = SDL3.createHBox({spacing: 8, h: 32, pad_y: 0})
+    var cancel = SDL3.createButton({w: 72, h: 32, text: "取消", font_size: 13})
+    cancel.on_click(func() { close_rule_dlg() })
+    var ok = SDL3.createButton({w: 72, h: 32, text: "确定", font_size: 13, type: "primary"})
+    ok.on_click(func() { submit_rule() })
+    foot.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0, align: 1})
+    foot.add(cancel, {grow: 0, shrink: 0, align: 3})
+    foot.add(ok, {grow: 0, shrink: 0, align: 3})
+    body.add(foot, {grow: 0, shrink: 0, basis: 32, align: 3})
+    return body
+}
+
+func show_rule_dlg(Window parent, string title) {
+    gDlgOpen = true
+    OverlayDialog ov = ensure_rule_dlg(parent)
+    ov.set_title(title)
+    ov.set_card(470, 580)
+    ov.set_body(build_rule_body())
+    ov.show()
+    if gDlgNameEdit is Edit => e { e.focus() }
+    SDL3.markFrameRedraw()
+}
+
+func close_rule_dlg() {
+    if gDlg is OverlayDialog => d { d.hide() }
+    gDlgOpen = false
+    SDL3.markFrameRedraw()
+}
+
+// ==================== 删除确认弹窗 ====================
+
+func ensure_confirm_dlg(Window parent): OverlayDialog {
+    if gConfirm is OverlayDialog => d { return d }
+    OverlayDialog d = SDL3.createOverlayDialog({
+        w: 440, h: 250, title: "确认删除", title_size: 14,
+        scrim: 60, bg_color: #FFFFFFFF, border_color: #E2E8F0FF,
+        text_color: #1E293BFF, dismiss_on_scrim: true, modal: true
+    })
+    d.on_close(func() {
+        gConfirmOpen = false
+        gPendingDelId = -1
+        SDL3.markFrameRedraw()
+    })
+    parent.addOverlayDialog(d)
+    gConfirm = d
+    return d
+}
+
+func build_confirm_body(): VBox {
+    var body = SDL3.createVBox({x: 0, y: 0, w: 436, h: 210, pad_x: 20, pad_y: 14, spacing: 8})
+    body.add(SDL3.createLabel({text: "确定删除这条映射规则吗？", font_size: 13}), {grow: 0, shrink: 0})
+    body.add(SDL3.createLabel({text: "名称：" + gConfirmName, font_size: 12}), {grow: 0, shrink: 0})
+    body.add(SDL3.createLabel({text: "转发：" + gConfirmFlow, font_size: 12}), {grow: 0, shrink: 0})
+    if gConfirmWarn != "" {
+        body.add(SDL3.createLabel({text: gConfirmWarn, font_size: 12}), {grow: 0, shrink: 0})
+    }
+    body.add(SDL3.createVBox({h: 1}), {grow: 1, shrink: 1, basis: 1})
+    var foot = SDL3.createHBox({spacing: 8, h: 32, pad_y: 0})
+    var cancel = SDL3.createButton({w: 84, h: 32, text: "取消", font_size: 13})
+    cancel.on_click(func() { close_confirm_dlg() })
+    var ok = SDL3.createButton({w: 96, h: 32, text: "确认删除", font_size: 13, type: "danger"})
+    ok.on_click(func() { confirm_delete_rule() })
+    foot.add(SDL3.createLabel({text: ""}), {grow: 1, shrink: 0, align: 1})
+    foot.add(cancel, {grow: 0, shrink: 0, align: 3})
+    foot.add(ok, {grow: 0, shrink: 0, align: 3})
+    body.add(foot, {grow: 0, shrink: 0, basis: 32, align: 3})
+    return body
+}
+
+func show_confirm_dlg(Window parent) {
+    gConfirmOpen = true
+    OverlayDialog ov = ensure_confirm_dlg(parent)
+    ov.set_title("确认删除")
+    ov.set_card(440, 250)
+    ov.set_body(build_confirm_body())
+    ov.show()
+    SDL3.markFrameRedraw()
+}
+
+func close_confirm_dlg() {
+    if gConfirm is OverlayDialog => d { d.hide() }
+    gConfirmOpen = false
+    gPendingDelId = -1
+    SDL3.markFrameRedraw()
+}
+
+export func is_dialog_open(): bool { return gDlgOpen or gConfirmOpen }
+
+export func open_new_rule_dialog(Window parent) {
+    if gDlgOpen { return }
+    gEditingId = -1
+    gDraftName = ""
+    gDraftInIp = ""
+    gDraftInPort = ""
+    gDraftOutIp = ""
+    gDraftOutPort = ""
+    gDraftNote = ""
+    show_rule_dlg(parent, "新增映射")
+}
+
+export func open_edit_rule_dialog(Window parent) {
+    if gDlgOpen { return }
+    int i = selected_rule_index()
+    if i < 0 { SDL3.toast("请先选中一条映射规则"); return }
+    Rule r = gRules[i]
+    gEditingId = r.id
+    gDraftName = r.name
+    gDraftInIp = if bind_scope(r.in_ip) == "0.0.0.0" then "" else r.in_ip
+    gDraftInPort = _str(r.in_port)
+    gDraftOutIp = r.out_ip
+    gDraftOutPort = _str(r.out_port)
+    gDraftNote = r.note
+    show_rule_dlg(parent, "编辑映射")
+}
+
+// 读取弹窗字段 → 校验 → 落盘（校验不过只 toast，不关弹窗）
+func submit_rule() {
+    string name = gDraftName
+    string in_ip_raw = gDraftInIp
+    string in_port_raw = gDraftInPort
+    string out_ip_raw = gDraftOutIp
+    string out_port_raw = gDraftOutPort
+    string note = gDraftNote
+    if gDlgNameEdit is Edit => e { name = e.get_text().trim() }
+    if gDlgInIpEdit is Edit => e { in_ip_raw = e.get_text().trim() }
+    if gDlgInPortEdit is Edit => e { in_port_raw = e.get_text().trim() }
+    if gDlgOutIpEdit is Edit => e { out_ip_raw = e.get_text().trim() }
+    if gDlgOutPortEdit is Edit => e { out_port_raw = e.get_text().trim() }
+    if gDlgNoteEdit is Edit => e { note = e.get_text().trim() }
+
+    int in_port = parse_port_text(in_port_raw)
+    if in_port < 0 { SDL3.toast("输入端口须为 1 - 65535 的整数"); return }
+    int out_port = parse_port_text(out_port_raw)
+    if out_port < 0 { SDL3.toast("输出端口须为 1 - 65535 的整数"); return }
+
+    string in_ip = norm_in_ip(in_ip_raw)
+    if in_ip != "Any IP" and not valid_ipv4(in_ip) {
+        SDL3.toast("输入 IP 须为合法 IPv4 地址（如 192.168.1.10），或留空表示任意")
+        return
+    }
+    if out_ip_raw == "" { SDL3.toast("输出 IP 不能为空"); return }
+    if has_blank(out_ip_raw) { SDL3.toast("输出 IP 不能包含空格"); return }
+
+    string conflict = conflict_rule(in_ip, in_port, gEditingId)
+    if conflict != "" {
+        SDL3.toast("入站端口 " + _str(in_port) + " 已被规则「" + conflict + "」占用")
+        return
+    }
+
+    if gEditingId < 0 {
+        // ---- 新增 ----
+        Rule r = new Rule()
+        r.id = new_rule_id()
+        r.name = if name != "" then name else ("映射 " + _str(r.id))
+        r.in_ip = in_ip
+        r.in_port = in_port
+        r.out_ip = out_ip_raw
+        r.out_port = out_port
+        r.note = note
+        gRules.add(r)
+        save_rules()
+        close_rule_dlg()
+        refresh_table()
+        select_rule_by_id(r.id)
+        SDL3.toast("已新增映射：" + r.name + "（" + _str(in_port) + " → " + out_ip_raw + ":" + _str(out_port) + "）")
+        logh.add("信息", "端口映射", "新增映射：" + r.name + "（" + bind_scope(r.in_ip) + ":" + _str(in_port) + " → " + out_ip_raw + ":" + _str(out_port) + "）")
+        return
+    }
+
+    // ---- 编辑 ----
+    int eid = gEditingId
+    int i = rule_index_by_id(eid)
+    if i < 0 {
+        close_rule_dlg()
+        refresh_table()
+        SDL3.toast("该映射规则已不存在")
+        return
+    }
+    Rule r = gRules[i]
+    if name != "" { r.name = name }
+    r.in_ip = in_ip
+    r.in_port = in_port
+    r.out_ip = out_ip_raw
+    r.out_port = out_port
+    r.note = note
+    save_rules()
+    bool wasRunning = r.running or fwd.has_job(eid)
+    close_rule_dlg()
+    if wasRunning {
+        if fwd.has_job(eid) {
+            fwd.stop_fwd(eid)
+            add_restart(eid)
+            SDL3.toast("已保存，正在按新配置重启转发…")
+        } else {
+            bool ok = fwd.start_fwd(eid, r.in_ip, r.in_port, r.out_ip, r.out_port)
+            if ok {
+                add_restart_up(eid)
+                SDL3.toast("已保存，正在按新配置重启转发…")
+            } else {
+                r.running = false
+                SDL3.toast("已保存，但重启失败：入站地址 / 端口无效或端口被占用")
+            }
+        }
+    } else {
+        SDL3.toast("已保存")
+    }
+    logh.add("信息", "端口映射", "保存映射：" + r.name + "（" + bind_scope(r.in_ip) + ":" + _str(r.in_port) + " → " + r.out_ip + ":" + _str(r.out_port) + "）")
+    refresh_table()
+    select_rule_by_id(eid)
+}
+
+// 离开本页时清掉指向已销毁控件的引用（页面重建时 build_portmap 会重新赋值）
+export func on_leave() {
+    gPageActive = false
+    gTable = null
+    gSearch = null
+    gFilter = null
+    gStatRules = null
+    gStatRunning = null
+    gStatConns = null
+    gStatTraffic = null
+    gFoot = null
+    gBadge = null
+    // 弹窗挂在 Window 上，不随页面销毁；离开页面时收起并清掉控件引用
+    if gDlgOpen {
+        if gDlg is OverlayDialog => d { d.hide() }
+        gDlgOpen = false
+    }
+    if gConfirmOpen {
+        if gConfirm is OverlayDialog => d { d.hide() }
+        gConfirmOpen = false
+    }
+    gPendingDelId = -1
+    gDlgNameEdit = null
+    gDlgInIpEdit = null
+    gDlgInPortEdit = null
+    gDlgOutIpEdit = null
+    gDlgOutPortEdit = null
+    gDlgNoteEdit = null
+}
+
+export func build_portmap(Window parent): Widget {
+    gParent = parent
+    init_rules()
+    var root = SDL3.createVBox({pad_x: 18, pad_y: 14, spacing: 12})
+
+    // ---- 页头 ----
+    var header = SDL3.createHBox({spacing: 10, h: 56, pad_y: 0})
+    var hMain = SDL3.createVBox({spacing: 3, pad_y: 0})
+    hMain.add(SDL3.createLabel({text: "端口映射", font_size: 18}), {grow: 0, shrink: 0})
+    hMain.add(SDL3.createLabel({text: "管理本地转发规则，实时查看连接与流量", font_size: 12}), {grow: 0, shrink: 0})
+    header.add(hMain, {grow: 1, shrink: 0, align: 1})
+    gBadge = SDL3.createBadge({text: "○ 未启动", bg_color: #F1F5F9FF, border_color: #CBD5E1FF, text_color: #64748BFF})
+    header.add(gBadge, {grow: 0, shrink: 0, align: 3})
+    root.add(header, {grow: 0, shrink: 0, basis: 56, align: 3})
+
+    // ---- 统计卡片行（VBox 作卡片容器，显式 basis 保证高度）----
+    var stats = SDL3.createHBox({spacing: 10, h: 82, pad_y: 0})
+    gStatRules = SDL3.createLabel({text: "0", font_size: 20})
+    gStatRunning = SDL3.createLabel({text: "0", font_size: 20})
+    gStatConns = SDL3.createLabel({text: "0", font_size: 20})
+    gStatTraffic = SDL3.createLabel({text: "0 MB", font_size: 20})
+    var c1 = SDL3.createVBox({pad_x: 14, pad_y: 10, spacing: 2, bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF, h: 82})
+    c1.add(SDL3.createLabel({text: "映射规则", font_size: 12}), {grow: 0, shrink: 0})
+    c1.add(gStatRules, {grow: 0, shrink: 0})
+    c1.add(SDL3.createLabel({text: "当前配置总数", font_size: 11}), {grow: 0, shrink: 0})
+    var c2 = SDL3.createVBox({pad_x: 14, pad_y: 10, spacing: 2, bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF, h: 82})
+    c2.add(SDL3.createLabel({text: "运行中", font_size: 12}), {grow: 0, shrink: 0})
+    c2.add(gStatRunning, {grow: 0, shrink: 0})
+    c2.add(SDL3.createLabel({text: "生效的转发", font_size: 11}), {grow: 0, shrink: 0})
+    var c3 = SDL3.createVBox({pad_x: 14, pad_y: 10, spacing: 2, bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF, h: 82})
+    c3.add(SDL3.createLabel({text: "活跃连接", font_size: 12}), {grow: 0, shrink: 0})
+    c3.add(gStatConns, {grow: 0, shrink: 0})
+    c3.add(SDL3.createLabel({text: "实时连接数", font_size: 11}), {grow: 0, shrink: 0})
+    var c4 = SDL3.createVBox({pad_x: 14, pad_y: 10, spacing: 2, bg_color: #FFFFFFFF, bg_radius: 10, border: true, border_color: #E2E8F0FF, h: 82})
+    c4.add(SDL3.createLabel({text: "累计转发", font_size: 12}), {grow: 0, shrink: 0})
+    c4.add(gStatTraffic, {grow: 0, shrink: 0})
+    c4.add(SDL3.createLabel({text: "输入 + 输出", font_size: 11}), {grow: 0, shrink: 0})
+    stats.add(c1, {grow: 1, shrink: 0, align: 3})
+    stats.add(c2, {grow: 1, shrink: 0, align: 3})
+    stats.add(c3, {grow: 1, shrink: 0, align: 3})
+    stats.add(c4, {grow: 1, shrink: 0, align: 3})
+    root.add(stats, {grow: 0, shrink: 0, basis: 82, align: 3})
+
+    // ---- 操作工具栏 ----
+    // 注意：VBox 里的子项只有带 align:3 才会横向铺满；否则容器只有自然宽度(300)，
+    // 子按钮全部溢出容器外 ⇒ 命中路由按容器矩形裁剪 ⇒ 右侧按钮点不到（踩过）
+    var bar = SDL3.createHBox({spacing: 8, h: 48, pad_y: 8})
+    var addBtn = SDL3.createButton({w: 104, h: 32, text: "+ 新增映射", font_size: 13, type: "primary"})
+    addBtn.on_click(func() { do_add() })
+    var editBtn = SDL3.createButton({w: 74, h: 32, text: "编辑", font_size: 13})
+    editBtn.on_click(func() { do_edit() })
+    var delBtn = SDL3.createButton({w: 74, h: 32, text: "删除", font_size: 13})
+    delBtn.on_click(func() { do_delete() })
+    var startBtn = SDL3.createButton({w: 74, h: 32, text: "启动", font_size: 13, type: "success"})
+    startBtn.on_click(func() { do_toggle(true) })
+    var stopBtn = SDL3.createButton({w: 74, h: 32, text: "停止", font_size: 13})
+    stopBtn.on_click(func() { do_toggle(false) })
+    bar.add(addBtn, {grow: 0, shrink: 0, align: 3})
+    bar.add(editBtn, {grow: 0, shrink: 0, align: 3})
+    bar.add(delBtn, {grow: 0, shrink: 0, align: 3})
+    bar.add(startBtn, {grow: 0, shrink: 0, align: 3})
+    bar.add(stopBtn, {grow: 0, shrink: 0, align: 3})
+    // 弹性空白：把搜索框与筛选下拉推到右侧（无此占位时后续控件会跟随按钮排布）
+    var gap = SDL3.createLabel({text: ""})
+    bar.add(gap, {grow: 1, shrink: 0, align: 3})
+    gSearch = SDL3.createEdit({w: 180, h: 32, font_size: 13, placeholder: "搜索名称 / IP / 端口"})
+    if gSearch is Edit => se { se.on_change(func() { refresh_table() }) }
+    bar.add(gSearch, {grow: 0, shrink: 0, align: 3})
+    gFilter = SDL3.createComboBox({w: 100, h: 32, font_size: 13, items: ["全部", "仅运行中", "仅已停止"]})
+    if gFilter is ComboBox => cb { cb.set_selected(0); cb.on_change(func(int idx) { refresh_table() }) }
+    bar.add(gFilter, {grow: 0, shrink: 0, align: 3})
+    root.add(bar, {grow: 0, shrink: 0, align: 3})
+
+    // ---- 规则表 ----
+    gTable = SDL3.createTable({
+        headers: ["名称", "状态", "输入 IP", "输入端口", "输出 IP", "输出端口", "连接数", "输入流量", "输出流量", "备注"],
+        col_widths: [158.0, 78.0, 84.0, 72.0, 104.0, 72.0, 58.0, 78.0, 78.0, 118.0],
+        aligns: [0, 1, 0, 1, 0, 1, 1, 2, 2, 0],
+        header_aligns: [0, 1, 0, 1, 0, 1, 1, 2, 2, 0],
+        zebra: true, item_h: 30, header_h: 32, font_size: 13,
+        sortable: true, col_reorder: false, resizable: false,
+        empty_text: "还没有映射规则 —— 点「+ 新增映射」创建第一条"
+    })
+    root.add(gTable, {grow: 1, shrink: 1})
+
+    // ---- 底部状态栏 ----
+    gFoot = SDL3.createLabel({text: "", font_size: 12})
+    root.add(gFoot, {grow: 0, shrink: 0, align: 3})
+    gPageActive = true
+    gDirty = 1
+    refresh_table()
+    return root
+}
